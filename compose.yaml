@@ -1,0 +1,92 @@
+x-backend-environment: &backend_environment
+  DATABASE_URL: postgresql+psycopg://fts:${POSTGRES_PASSWORD}@postgres:5432/fts
+  JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
+  JWT_TTL_SECONDS: ${JWT_TTL_SECONDS:-86400}
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+  FILE_STORAGE_PATH: /service/storage/files
+  MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-52428800}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: fts
+      POSTGRES_USER: fts
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fts -d fts"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  node-a:
+    build: .
+    command: sh -c "alembic upgrade head && uvicorn app.api.main:create_app --factory --host 0.0.0.0 --port 8000"
+    environment:
+      <<: *backend_environment
+      NODE_ID: A
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    volumes:
+      - files_data:/service/storage/files
+      - node_a_data:/service/data/node
+    ports:
+      - "127.0.0.1:8001:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck: &backend_health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  node-b:
+    build: .
+    environment:
+      <<: *backend_environment
+      NODE_ID: B
+    volumes:
+      - files_data:/service/storage/files
+      - node_b_data:/service/data/node
+    ports:
+      - "127.0.0.1:8002:8000"
+    depends_on:
+      node-a:
+        condition: service_healthy
+    healthcheck: *backend_health
+
+  node-c:
+    build: .
+    environment:
+      <<: *backend_environment
+      NODE_ID: C
+    volumes:
+      - files_data:/service/storage/files
+      - node_c_data:/service/data/node
+    ports:
+      - "127.0.0.1:8003:8000"
+    depends_on:
+      node-a:
+        condition: service_healthy
+    healthcheck: *backend_health
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8001}
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      node-a:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  files_data:
+  node_a_data:
+  node_b_data:
+  node_c_data:

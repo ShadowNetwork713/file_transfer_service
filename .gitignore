@@ -1,5 +1,6 @@
 # secrets
 .env
+.env.fts
 .env.*
 *.env
 !.env.example
