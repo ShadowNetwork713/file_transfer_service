@@ -26,8 +26,9 @@ docker compose --env-file .env.fts exec node-a python -m scripts.seed_admin
 ## Локальная проверка
 
 ```powershell
-python -m pip install -e .
+python -m pip install -e ".[test]"
 python -m unittest discover -s tests -t .
+python -m pytest tests
 cd frontend
 npm install
 npm run build
