@@ -34,5 +34,3 @@ npm run build
 ```
 
 Для локального запуска backend отдельно нужны `DATABASE_URL`, `JWT_SECRET`, миграция `alembic upgrade head`, после чего `uvicorn app.api.main:create_app --factory --reload`. `FILE_STORAGE_PATH` по умолчанию `storage/files`; реальные файлы и секреты исключены из Git.
-
-Общий контракт для трёх разработчиков — [TEAM_CONTRACT.md](TEAM_CONTRACT.md), распределение задач — [NEXT_WORK.md](NEXT_WORK.md).
