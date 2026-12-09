@@ -1,7 +1,9 @@
 import {useEffect, useState, type FormEvent, type ReactNode} from 'react';
 import {Bell, Download, FileCheck, Files, Inbox, LayoutDashboard, LogOut, Send, ShieldCheck, Trash2, Upload, UserRound, X} from 'lucide-react';
 import {downloadFile, getToken, request, setToken} from './api/http';
-import type {DocumentItem, HistoryItem, Notification, Page, Paged, User, Verification} from './types';
+import type {DocumentItem, HistoryItem, Notification, Page, Paged, RegistrationStatus, User, Verification} from './types';
+
+const LIST_PAGE_SIZE = 20;
 
 const navigation: {page:Page; title:string; icon:typeof Files}[] = [
   {page:'dashboard', title:'Обзор', icon:LayoutDashboard},
@@ -26,6 +28,13 @@ function Modal({title, onClose, children}:{title:string; onClose:()=>void; child
   </div>;
 }
 
+function OperationFeedback({operation,error}:{operation:string; error:string}) {
+  return <>
+    {operation&&<p className="notice section" role="status">{operation}…</p>}
+    {error&&<p className="notice error section" role="alert">{error}</p>}
+  </>;
+}
+
 function formatSize(bytes:number) {
   return bytes < 1024 ? `${bytes} Б` : bytes < 1048576 ? `${(bytes/1024).toFixed(1)} КБ` : `${(bytes/1048576).toFixed(1)} МБ`;
 }
@@ -38,7 +47,7 @@ function Status({document}:{document:DocumentItem}) {
   if(document.status==='DELETED') return <span className="tag bad">Удалён</span>;
   const state = document.registrationStatus;
   return <span className={`tag ${state==='CONFIRMED'?'ok':state==='FAILED'?'bad':'wait'}`}>
-    {state==='CONFIRMED'?'Подтверждён':state==='FAILED'?'Ошибка':state==='CONFIRMING'?'Согласование':'Ожидает регистрации'}
+    {state==='CONFIRMED'?'Подтверждён':state==='FAILED'?'Ошибка':state==='CONFIRMING'?'Согласование':state==='PROPOSED'?'Предложен':'Ожидает регистрации'}
   </span>;
 }
 
@@ -78,7 +87,7 @@ function Auth({onSuccess, onError}:{onSuccess:(user:User, token:string)=>void; o
       <Button primary type="submit" disabled={busy}>{busy?'Подождите…':register?'Зарегистрироваться':'Войти'}</Button>
     </form>
     <p className="space muted">{register?'Уже есть аккаунт?':'Нет аккаунта?'} <button className="text-button" onClick={()=>setRegister(!register)}>{register?'Войти':'Регистрация'}</button></p>
-  </div><div className="auth-hero"><ShieldCheck size={70}/><h1>Ваши документы в одном месте.</h1><p>Загружайте файлы и предоставляйте доступ другим пользователям после регистрации хеша.</p></div></div>;
+  </div><div className="auth-hero"><ShieldCheck size={70}/><h1>Ваши документы в одном месте.</h1><p>Загружайте файлы и предоставляйте доступ другим пользователям. Статус регистрации хеша виден у каждого документа.</p></div></div>;
 }
 
 export default function App() {
@@ -89,15 +98,29 @@ export default function App() {
   const [total, setTotal] = useState(0);
   const [selected, setSelected] = useState<DocumentItem|null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState('');
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [receivers, setReceivers] = useState<User[]>([]);
+  const [receiversLoading, setReceiversLoading] = useState(false);
+  const [receiversError, setReceiversError] = useState('');
+  const [receiverSearch, setReceiverSearch] = useState('');
   const [receiverId, setReceiverId] = useState('');
   const [dialog, setDialog] = useState<'upload'|'document'|'share'|'delete'|null>(null);
   const [verifyId, setVerifyId] = useState('');
   const [verification, setVerification] = useState<Verification|null>(null);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState('');
+  const [operationError, setOperationError] = useState('');
   const [search, setSearch] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [listPage, setListPage] = useState(1);
+  const [registrationFilter, setRegistrationFilter] = useState<RegistrationStatus|''>('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [contentLoading, setContentLoading] = useState(false);
+  const [contentError, setContentError] = useState('');
   const [dark, setDark] = useState(false);
   const [revision, setRevision] = useState(0);
 
@@ -111,33 +134,79 @@ export default function App() {
   },[]);
 
   useEffect(()=>{
+    const timer = window.setTimeout(()=>setSearchQuery(search),250);
+    return ()=>window.clearTimeout(timer);
+  },[search]);
+
+  useEffect(()=>{
+    if(dialog!=='share') return;
+    let active = true;
+    setReceiversLoading(true);
+    setReceiversError('');
+    const timer = window.setTimeout(()=>{
+      request<{items:User[]}>(`/api/users/search?q=${encodeURIComponent(receiverSearch)}`)
+        .then(result=>{if(active)setReceivers(result.items);})
+        .catch(error=>{if(active)setReceiversError((error as Error).message);})
+        .finally(()=>{if(active)setReceiversLoading(false);});
+    },250);
+    return ()=>{active=false;window.clearTimeout(timer);};
+  },[dialog,receiverSearch]);
+
+  useEffect(()=>{
     if(!user) return;
     let active = true;
-    async function refresh() {
+    async function refresh(showLoading = false) {
+      if(showLoading && active) {setContentLoading(true);setContentError('');}
       try {
         if(page==='notifications') {
           const result = await request<{items:Notification[]}>('/api/notifications');
-          if(active) setNotifications(result.items);
+          if(active) {setNotifications(result.items);setContentError('');}
         } else if(page==='verify') {
+          const query = `?q=${encodeURIComponent(searchQuery)}&pageSize=100`;
           const [ownedResult,incomingResult] = await Promise.all([
-            request<Paged<DocumentItem>>('/api/documents?pageSize=100'),
-            request<Paged<DocumentItem>>('/api/documents/incoming?pageSize=100'),
+            request<Paged<DocumentItem>>(`/api/documents${query}`),
+            request<Paged<DocumentItem>>(`/api/documents/incoming${query}`),
           ]);
           const available = [...ownedResult.items,...incomingResult.items];
-          if(active) setDocuments(available.filter((document,index)=>available.findIndex(item=>item.id===document.id)===index));
+          if(active) {
+            setDocuments(available.filter((document,index)=>available.findIndex(item=>item.id===document.id)===index));
+            setContentError('');
+          }
         } else if(page==='dashboard' || page==='documents' || page==='incoming' || page==='outgoing') {
           const suffix = page==='incoming'?'/incoming':page==='outgoing'?'/outgoing':'';
-          const result = await request<Paged<DocumentItem>>(`/api/documents${suffix}?q=${encodeURIComponent(search)}&pageSize=100`);
-          if(active) {setDocuments(result.items);setTotal(result.total);}
+          if(page!=='dashboard' && dateFrom && dateTo && dateFrom>dateTo) {
+            throw new Error('Начальная дата позже конечной');
+          }
+          const query = new URLSearchParams({
+            q:page==='dashboard'?'':searchQuery,
+            page:String(page==='dashboard'?1:listPage),
+            pageSize:String(page==='dashboard'?100:LIST_PAGE_SIZE),
+          });
+          if(page!=='dashboard') {
+            if(registrationFilter) query.set('registrationStatus',registrationFilter);
+            if(dateFrom) query.set('dateFrom',dateFrom);
+            if(dateTo) query.set('dateTo',dateTo);
+          }
+          const result = await request<Paged<DocumentItem>>(`/api/documents${suffix}?${query}`);
+          if(active) {
+            setDocuments(result.items);
+            setTotal(result.total);
+            setContentError('');
+            if(page!=='dashboard' && result.total>0 && listPage>Math.ceil(result.total/LIST_PAGE_SIZE)) {
+              setListPage(Math.ceil(result.total/LIST_PAGE_SIZE));
+            }
+          }
         }
       } catch(error) {
-        if(active) setMessage((error as Error).message);
+        if(active) setContentError((error as Error).message);
+      } finally {
+        if(active && showLoading) setContentLoading(false);
       }
     }
-    void refresh();
-    const interval = window.setInterval(()=>void refresh(),5000);
-    return ()=>{active=false;window.clearInterval(interval);};
-  },[user,page,search,revision]);
+    void refresh(true);
+    const interval = page==='profile' ? null : window.setInterval(()=>void refresh(),5000);
+    return ()=>{active=false;if(interval!==null)window.clearInterval(interval);};
+  },[user,page,searchQuery,listPage,registrationFilter,dateFrom,dateTo,revision]);
 
   useEffect(()=>{
     if(!message) return;
@@ -145,25 +214,36 @@ export default function App() {
     return ()=>window.clearTimeout(timer);
   },[message]);
 
-  async function run(action:()=>Promise<unknown>, success:string) {
+  async function run(action:()=>Promise<unknown>, success:string, label:string) {
     setBusy(true);
+    setOperation(label);
+    setOperationError('');
     try {
       await action();
       setMessage(success);
       setRevision(value=>value+1);
       setDialog(null);
     } catch(error) {
-      setMessage((error as Error).message);
+      const errorMessage = (error as Error).message;
+      setOperationError(errorMessage);
+      setMessage(errorMessage);
     } finally {
       setBusy(false);
+      setOperation('');
     }
   }
 
   function openDocument(document:DocumentItem) {
     setSelected(document);
     setDialog('document');
+    setHistory([]);
+    setHistoryLoading(true);
+    setHistoryError('');
+    setOperationError('');
     request<{items:HistoryItem[]}>(`/api/documents/${document.id}/history`)
-      .then(result=>setHistory(result.items)).catch(error=>setMessage(error.message));
+      .then(result=>setHistory(result.items))
+      .catch(error=>setHistoryError((error as Error).message))
+      .finally(()=>setHistoryLoading(false));
   }
 
   function signOut() {
@@ -183,29 +263,83 @@ export default function App() {
     <aside className="sidebar">
       <div className="brand"><div className="brand-icon"><ShieldCheck size={24}/></div><div><b>fts<span>.</span></b><small>File Transfer Service</small></div></div>
       <div className="nav-label">Рабочее пространство</div>
-      {navigation.map(({page:itemPage,title,icon:Icon})=><button key={itemPage} title={title} className={'nav '+(page===itemPage?'active':'')} onClick={()=>{setPage(itemPage);setSearch('');setVerification(null);}}><Icon size={18}/><span>{title}</span></button>)}
+      {navigation.map(({page:itemPage,title,icon:Icon})=><button key={itemPage} title={title} className={'nav '+(page===itemPage?'active':'')} onClick={()=>{setPage(itemPage);setSearch('');setListPage(1);setRegistrationFilter('');setDateFrom('');setDateTo('');setContentError('');setOperationError('');setVerification(null);}}><Icon size={18}/><span>{title}</span></button>)}
       <div className="sidebar-bottom"><button className="nav" onClick={signOut}><LogOut size={18}/><span>Выйти</span></button></div>
     </aside>
     <main className="workspace"><header className="topbar"><div className="breadcrumbs">FTS / <strong>{pageTitle}</strong></div><div className="top-actions"><button className="icon-btn" title="Тема" onClick={()=>setDark(!dark)}>◐</button><button className="profile-btn" onClick={()=>setPage('profile')}><div className="avatar">{user.name[0]}</div><strong>{user.name}</strong></button></div></header>
       <div className="content">
-        <div className="heading"><div><h1>{pageTitle}</h1><p>{page==='dashboard'?'Ваши файлы и действия':page==='profile'?'Данные учётной записи':'Работа с файлами'}</p></div>{(page==='dashboard'||page==='documents')&&<Button primary onClick={()=>setDialog('upload')}><Upload size={16}/> Загрузить файл</Button>}</div>
+         <div className="heading"><div><h1>{pageTitle}</h1><p>{page==='dashboard'?'Ваши файлы и действия':page==='profile'?'Данные учётной записи':'Работа с файлами'}</p></div>{(page==='dashboard'||page==='documents')&&<Button primary onClick={()=>{setOperationError('');setDialog('upload');}}><Upload size={16}/> Загрузить файл</Button>}</div>
         {page==='dashboard'&&<><div className="grid3"><section className="card"><div className="stat-label">Мои документы</div><div className="stat-value">{total}</div></section><section className="card"><div className="stat-label">Подтверждены среди показанных</div><div className="stat-value">{confirmed.length}</div></section><section className="card"><div className="stat-label">Ожидают среди показанных</div><div className="stat-value">{owned.filter(document=>document.registrationStatus!=='CONFIRMED').length}</div></section></div><h2 className="section-title">Последние документы</h2></>}
         {(page==='dashboard'||page==='documents'||page==='incoming'||page==='outgoing')&&<>
-          {page!=='dashboard'&&<div className="toolbar"><input className="search" placeholder="Поиск по названию" value={search} onChange={event=>setSearch(event.target.value)}/></div>}
+           {page!=='dashboard'&&<div className="toolbar">
+             <input className="search" aria-label="Поиск по названию" placeholder="Поиск по названию" value={search} onChange={event=>{setSearch(event.target.value);setListPage(1);}}/>
+             <select className="filter-control" aria-label="Статус регистрации" value={registrationFilter} onChange={event=>{setRegistrationFilter(event.target.value as RegistrationStatus|'');setListPage(1);}}>
+               <option value="">Все статусы</option><option value="PENDING">Ожидает</option><option value="PROPOSED">Предложен</option><option value="CONFIRMING">Согласование</option><option value="CONFIRMED">Подтверждён</option><option value="FAILED">Ошибка</option>
+             </select>
+             <label className="filter-date">С <input type="date" value={dateFrom} onChange={event=>{setDateFrom(event.target.value);setListPage(1);}}/></label>
+             <label className="filter-date">По <input type="date" value={dateTo} onChange={event=>{setDateTo(event.target.value);setListPage(1);}}/></label>
+           </div>}
+           {contentError&&<div className="notice error section" role="alert"><span>{contentError}</span><Button onClick={()=>setRevision(value=>value+1)}>Повторить</Button></div>}
           <section className="table-card"><div className="table-scroll"><table><thead><tr><th>Файл</th><th>Владелец</th><th>Размер</th><th>Загружен</th><th>Регистрация</th></tr></thead><tbody>
-            {documents.map(document=><tr key={document.id}><td><button className="doc-name-btn" onClick={()=>openDocument(document)}>{document.name}</button></td><td>{document.ownerName}</td><td>{formatSize(document.size)}</td><td>{formatDate(document.createdAt)}</td><td><Status document={document}/></td></tr>)}
-          </tbody></table></div>{documents.length===0&&<div className="empty">Документы не найдены</div>}</section>
+             {!contentLoading&&!contentError&&documents.map(document=><tr key={document.id}><td><button className="doc-name-btn" onClick={()=>openDocument(document)}>{document.name}</button></td><td>{document.ownerName}</td><td>{formatSize(document.size)}</td><td>{formatDate(document.createdAt)}</td><td><Status document={document}/></td></tr>)}
+           </tbody></table></div>{contentLoading?<div className="empty" role="status">Загрузка документов…</div>:!contentError&&documents.length===0&&<div className="empty">Документы не найдены</div>}</section>
+           {page!=='dashboard'&&!contentError&&!contentLoading&&total>0&&<div className="pager"><span>Найдено: {total}. Страница {listPage} из {Math.ceil(total/LIST_PAGE_SIZE)}</span><div className="actions"><Button disabled={listPage<=1} onClick={()=>setListPage(value=>value-1)}>Назад</Button><Button disabled={listPage>=Math.ceil(total/LIST_PAGE_SIZE)} onClick={()=>setListPage(value=>value+1)}>Далее</Button></div></div>}
         </>}
-        {page==='verify'&&<section className="card"><p className="muted">Выберите доступный документ и файл для проверки по подтверждённой записи.</p><label>Документ<select value={verifyId} onChange={event=>{setVerifyId(event.target.value);setVerification(null);}}><option value="">Выберите документ</option>{documents.map(document=><option key={document.id} value={document.id}>{document.name}</option>)}</select></label><input type="file" disabled={!verifyId||busy} onChange={event=>{const file=event.target.files?.[0];if(!file||!verifyId)return;const form=new FormData();form.append('file',file);void run(async()=>setVerification(await request<Verification>(`/api/documents/${verifyId}/verify`,'POST',form)),'Проверка завершена');event.target.value='';}}/>{verification&&<div className="notice section"><strong>{verification.status}</strong><p>{verification.message}</p><p className="small">Текущий хеш: {verification.currentHash}</p></div>}</section>}
-        {page==='notifications'&&<section className="card">{notifications.length===0?<div className="empty">Уведомлений нет</div>:notifications.map(item=><div className="activity" key={item.id}><div className="grow"><p>{item.text}</p><span className="muted small">{formatDate(item.createdAt)}</span></div>{!item.read&&<Button onClick={()=>void run(()=>request(`/api/notifications/${item.id}/read`,'PATCH'),'Прочитано')}>Прочитано</Button>}</div>)}</section>}
+        {page==='verify'&&<section className="card">
+          <p className="muted">Выберите доступный документ и файл для проверки по подтверждённой записи.</p>
+          <label>Поиск документа<input value={search} onChange={event=>{setSearch(event.target.value);setVerifyId('');setVerification(null);}} placeholder="Название файла"/></label>
+          {contentError&&<div className="notice error section" role="alert">{contentError}</div>}
+          {contentLoading&&<p className="muted section" role="status">Загрузка документов…</p>}
+          <label>Документ<select value={verifyId} disabled={contentLoading||!!contentError} onChange={event=>{setVerifyId(event.target.value);setVerification(null);}}><option value="">Выберите документ</option>{documents.map(document=><option key={document.id} value={document.id}>{document.name}</option>)}</select></label>
+          <input type="file" disabled={!verifyId||busy||contentLoading||!!contentError} onChange={event=>{const file=event.target.files?.[0];if(!file||!verifyId)return;const form=new FormData();form.append('file',file);setVerification(null);void run(async()=>setVerification(await request<Verification>(`/api/documents/${verifyId}/verify`,'POST',form)),'Проверка завершена','Проверка файла');event.target.value='';}}/>
+          <OperationFeedback operation={operation} error={operationError}/>
+          {verification&&<div className="notice section"><strong>{verification.status==='VALID'?'Целостность подтверждена':verification.status==='INVALID'?'Файл не совпадает':verification.status==='CHAIN_INVALID'?'Ошибка цепочки':'Ожидает подтверждения'}</strong><p>{verification.message}</p><p className="small">Текущий хеш: {verification.currentHash}</p></div>}
+        </section>}
+        {page==='notifications'&&<section className="card">
+          {contentError&&<div className="notice error" role="alert">{contentError}</div>}
+          {contentLoading?<div className="empty" role="status">Загрузка уведомлений…</div>:!contentError&&notifications.length===0?<div className="empty">Уведомлений нет</div>:!contentError&&notifications.map(item=><div className="activity" key={item.id}><div className="grow"><p>{item.text}</p><span className="muted small">{formatDate(item.createdAt)}</span></div>{!item.read&&<Button disabled={busy} onClick={()=>void run(()=>request(`/api/notifications/${item.id}/read`,'PATCH'),'Прочитано','Обновление уведомления')}>Прочитано</Button>}</div>)}
+          <OperationFeedback operation={operation} error={operationError}/>
+        </section>}
         {page==='profile'&&<section className="card"><h2>{user.name}</h2><p className="muted space">{user.email}</p><p className="space">Роль: {user.role==='admin'?'администратор':'пользователь'}</p><div className="section"><Button onClick={signOut}>Выйти</Button></div></section>}
       </div>
     </main>
   </div>
-  {dialog==='upload'&&<Modal title="Загрузка файла" onClose={()=>setDialog(null)}><p className="muted">Файл сохранится сразу. Регистрация хеша начнётся после подключения сети.</p><input className="space" type="file" disabled={busy} onChange={event=>{const file=event.target.files?.[0];if(!file)return;const form=new FormData();form.append('file',file);void run(()=>request('/api/documents','POST',form),'Файл сохранён. Регистрация ожидается.');}}/></Modal>}
-  {selected&&dialog==='document'&&<Modal title="Документ" onClose={()=>setDialog(null)}><h2>{selected.name}</h2><p className="muted space">{formatSize(selected.size)} · {selected.ownerName}</p><div className="section"><Status document={selected}/></div><p className="muted small section">BLAKE2b-256</p><div className="hash">{selected.fileHash}</div>{selected.recordHash&&<><p className="muted small">Хеш записи</p><div className="hash">{selected.recordHash}</div></>}<p className="muted small">Получатели: {selected.recipients.map(item=>item.name).join(', ')||'—'}</p><h3 className="section-title">История</h3>{history.map(item=><div className="activity" key={item.id}>{item.action} · {formatDate(item.createdAt)}</div>)}{history.length===0&&<p className="muted">Событий нет</p>}<div className="actions section"><Button onClick={()=>void run(()=>downloadFile(selected.id,selected.name),'Файл скачан')} disabled={!selected.canDownload||busy}><Download size={16}/> Скачать</Button><Button onClick={()=>{setVerifyId(selected.id);setPage('verify');setDialog(null);}}><FileCheck size={16}/> Проверить</Button>{selected.canShare&&<Button onClick={()=>{setReceiverId('');setDialog('share');request<{items:User[]}>('/api/users/search').then(result=>setReceivers(result.items)).catch(error=>setMessage(error.message));}}><Send size={16}/> Передать</Button>}{selected.canDelete&&<Button danger onClick={()=>setDialog('delete')}><Trash2 size={16}/> Удалить</Button>}{page==='incoming'&&<Button onClick={()=>void run(()=>request(`/api/documents/${selected.id}/received`,'POST'),'Получение отмечено')}>Подтвердить получение</Button>}</div></Modal>}
-  {selected&&dialog==='share'&&<Modal title="Передача файла" onClose={()=>setDialog(null)}><p>Выберите получателя для «{selected.name}».</p><label>Получатель<select value={receiverId} onChange={event=>setReceiverId(event.target.value)}><option value="">Выберите пользователя</option>{receivers.filter(item=>item.id!==selected.ownerId&&!selected.recipients.some(recipient=>recipient.id===item.id)).map(item=><option key={item.id} value={item.id}>{item.name} · {item.email}</option>)}</select></label><div className="actions end"><Button onClick={()=>setDialog(null)}>Отмена</Button><Button primary disabled={!receiverId||busy} onClick={()=>void run(()=>request(`/api/documents/${selected.id}/share`,'POST',JSON.stringify({receiverId})),'Документ передан')}>Передать</Button></div></Modal>}
-  {selected&&dialog==='delete'&&<Modal title="Удалить документ?" onClose={()=>setDialog(null)}><p>Файл станет недоступен. Метаданные сохранятся.</p><div className="actions end section"><Button onClick={()=>setDialog(null)}>Отмена</Button><Button danger disabled={busy} onClick={()=>void run(()=>request(`/api/documents/${selected.id}`,'DELETE'),'Файл удалён')}>Удалить</Button></div></Modal>}
+  {dialog==='upload'&&<Modal title="Загрузка файла" onClose={()=>setDialog(null)}>
+    <p className="muted">Файл сохранится сразу. Регистрация хеша начнётся автоматически; её статус появится в списке.</p>
+    <input className="space" type="file" disabled={busy} onChange={event=>{const file=event.target.files?.[0];if(!file)return;const form=new FormData();form.append('file',file);void run(()=>request('/api/documents','POST',form),'Файл сохранён. Регистрация ожидается.','Загрузка файла');}}/>
+    <OperationFeedback operation={operation} error={operationError}/>
+  </Modal>}
+  {selected&&dialog==='document'&&<Modal title="Документ" onClose={()=>setDialog(null)}>
+    <h2>{selected.name}</h2><p className="muted space">{formatSize(selected.size)} · {selected.ownerName}</p>
+    <div className="section"><Status document={selected}/></div>
+    <p className="muted small section">BLAKE2b-256</p><div className="hash">{selected.fileHash}</div>
+    {selected.recordHash&&<><p className="muted small">Хеш записи</p><div className="hash">{selected.recordHash}</div></>}
+    <p className="muted small">Получатели: {selected.recipients.map(item=>item.name).join(', ')||'—'}</p>
+    <h3 className="section-title">История</h3>
+    {historyLoading?<p className="muted" role="status">Загрузка истории…</p>:historyError?<p className="notice error" role="alert">{historyError}</p>:history.length===0?<p className="muted">Событий нет</p>:history.map(item=><div className="activity" key={item.id}>{item.action} · {formatDate(item.createdAt)}</div>)}
+    <div className="actions section">
+      <Button onClick={()=>void run(()=>downloadFile(selected.id,selected.name),'Файл скачан','Скачивание файла')} disabled={!selected.canDownload||busy}><Download size={16}/> Скачать</Button>
+      <Button onClick={()=>{setSearch('');setSearchQuery('');setVerifyId(selected.id);setPage('verify');setDialog(null);setOperationError('');}}><FileCheck size={16}/> Проверить</Button>
+      {selected.canShare&&<Button onClick={()=>{setReceiverId('');setReceiverSearch('');setReceivers([]);setOperationError('');setDialog('share');}}><Send size={16}/> Передать</Button>}
+      {selected.canDelete&&<Button danger onClick={()=>{setOperationError('');setDialog('delete');}}><Trash2 size={16}/> Удалить</Button>}
+      {page==='incoming'&&<Button disabled={busy} onClick={()=>void run(()=>request(`/api/documents/${selected.id}/received`,'POST'),'Получение отмечено','Подтверждение получения')}>Подтвердить получение</Button>}
+    </div>
+    <OperationFeedback operation={operation} error={operationError}/>
+  </Modal>}
+  {selected&&dialog==='share'&&<Modal title="Передача файла" onClose={()=>setDialog(null)}>
+    <p>Выберите получателя для «{selected.name}».</p>
+    <label>Поиск пользователя<input value={receiverSearch} onChange={event=>{setReceiverSearch(event.target.value);setReceiverId('');}} placeholder="Имя или email"/></label>
+    <label>Получатель<select value={receiverId} disabled={receiversLoading||!!receiversError} onChange={event=>setReceiverId(event.target.value)}><option value="">Выберите пользователя</option>{receivers.filter(item=>item.id!==selected.ownerId&&!selected.recipients.some(recipient=>recipient.id===item.id)).map(item=><option key={item.id} value={item.id}>{item.name} · {item.email}</option>)}</select></label>
+    {receiversLoading&&<p className="muted" role="status">Поиск пользователей…</p>}
+    {receiversError&&<p className="notice error" role="alert">{receiversError}</p>}
+    <OperationFeedback operation={operation} error={operationError}/>
+    <div className="actions end"><Button onClick={()=>setDialog(null)}>Отмена</Button><Button primary disabled={!receiverId||busy||receiversLoading||!!receiversError} onClick={()=>void run(()=>request(`/api/documents/${selected.id}/share`,'POST',JSON.stringify({receiverId})),'Документ передан','Передача файла')}>Передать</Button></div>
+  </Modal>}
+  {selected&&dialog==='delete'&&<Modal title="Удалить документ?" onClose={()=>setDialog(null)}>
+    <p>Файл станет недоступен. Метаданные сохранятся.</p>
+    <OperationFeedback operation={operation} error={operationError}/>
+    <div className="actions end section"><Button onClick={()=>setDialog(null)}>Отмена</Button><Button danger disabled={busy} onClick={()=>void run(()=>request(`/api/documents/${selected.id}`,'DELETE'),'Файл удалён','Удаление файла')}>Удалить</Button></div>
+  </Modal>}
   {message&&<div className="toast" role="status">{message}</div>}
   </div>;
 }

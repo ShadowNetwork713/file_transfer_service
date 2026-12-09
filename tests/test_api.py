@@ -5,9 +5,11 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 try:
     from fastapi.testclient import TestClient
@@ -20,6 +22,7 @@ try:
     from app.api import models  # noqa: F401
     from app.api.models import BlockchainTransaction, Document, RegistrationOutbox
     from app.consensus.service import ConsensusService, NodeConfig
+    from app.network.peer_protocol import PeerError
 except ModuleNotFoundError:
     TestClient = None
 
@@ -245,6 +248,29 @@ class ApiFlowTest(unittest.TestCase):
             "/api/documents/incoming", headers=receiver_headers
         ).json()["total"], 1)
 
+        with self.app.state.session_factory() as session:
+            for index, document_id in enumerate(document_ids):
+                session.get(Document, document_id).created_at = datetime(
+                    2026, 1, index + 1, tzinfo=timezone.utc
+                )
+            transaction = session.scalar(select(BlockchainTransaction).where(
+                BlockchainTransaction.document_id == document_ids[0]
+            ))
+            transaction.status = "CONFIRMED"
+            session.commit()
+        filtered = self.client.get(
+            "/api/documents?registrationStatus=CONFIRMED&dateFrom=2026-01-01"
+            "&dateTo=2026-01-01", headers=owner_headers
+        ).json()
+        self.assertEqual(filtered["total"], 1)
+        self.assertEqual(filtered["items"][0]["id"], document_ids[0])
+        invalid_range = self.client.get(
+            "/api/documents?dateFrom=2026-02-01&dateTo=2026-01-01",
+            headers=owner_headers,
+        )
+        self.assertEqual(invalid_range.status_code, 422)
+        self.assertEqual(invalid_range.json()["code"], "INVALID_DATE_RANGE")
+
     def test_concurrent_share_creates_one_permission_and_notification(self):
         _, owner_headers = self.register_and_login("Владелец", "owner@example.com")
         receiver_id, receiver_headers = self.register_and_login(
@@ -458,3 +484,116 @@ class ApiFlowTest(unittest.TestCase):
         unavailable = self.client.get(f"{endpoint}/download", headers=headers)
         self.assertEqual(unavailable.status_code, 503)
         self.assertEqual(unavailable.json()["code"], "PROOF_UNAVAILABLE")
+
+    def test_admin_role_and_user_management_use_current_database_role(self):
+        admin_id, admin_headers = self.register_and_login("Админ", "admin@example.com")
+        user_id, user_headers = self.register_and_login("Пользователь", "user@example.com")
+        endpoints = (
+            "/api/admin/users",
+            "/api/admin/logs",
+            "/api/admin/nodes",
+            "/api/admin/consensus",
+            "/api/admin/blocks",
+            "/api/admin/blocks/0",
+        )
+        for endpoint in endpoints:
+            self.assertEqual(self.client.get(endpoint, headers=admin_headers).status_code, 403)
+
+        with self.app.state.session_factory() as session:
+            session.get(models.User, admin_id).role = "admin"
+            session.commit()
+
+        users = self.client.get(
+            "/api/admin/users?q=user%40example.com&pageSize=1", headers=admin_headers
+        ).json()
+        self.assertEqual((users["total"], users["pageSize"]), (1, 1))
+        self.assertEqual(users["items"][0]["id"], user_id)
+        self.assertEqual(self.client.get(
+            "/api/admin/users", headers=user_headers
+        ).status_code, 403)
+        self.assertEqual(self.client.patch(
+            f"/api/admin/users/{admin_id}/active", headers=user_headers,
+            json={"active": False},
+        ).status_code, 403)
+        self.assertEqual(self.client.patch(
+            f"/api/admin/users/{admin_id}/active", headers=admin_headers,
+            json={"active": False},
+        ).status_code, 409)
+        blocked = self.client.patch(
+            f"/api/admin/users/{user_id}/active", headers=admin_headers,
+            json={"active": False},
+        )
+        self.assertEqual(blocked.status_code, 200)
+        self.assertFalse(blocked.json()["active"])
+        self.assertEqual(self.client.get(
+            "/api/users/me", headers=user_headers
+        ).status_code, 401)
+        self.assertEqual(self.client.get(
+            "/api/admin/logs?action=USER_BLOCK", headers=admin_headers
+        ).json()["total"], 1)
+        self.assertEqual(self.client.get(
+            "/api/admin/users?active=false", headers=admin_headers
+        ).json()["total"], 1)
+        self.assertTrue(self.client.patch(
+            f"/api/admin/users/{user_id}/active", headers=admin_headers,
+            json={"active": True},
+        ).json()["active"])
+
+        with self.app.state.session_factory() as session:
+            session.get(models.User, admin_id).role = "user"
+            session.commit()
+        self.assertEqual(self.client.get(
+            "/api/admin/users", headers=admin_headers
+        ).status_code, 403)
+
+    def test_admin_chain_and_signed_peer_status(self):
+        admin_id, headers = self.register_and_login("Админ", "admin@example.com")
+        document = self.client.post(
+            "/api/documents", headers=headers,
+            files={"file": ("photo.jpg", b"content")},
+        ).json()
+        with self.app.state.session_factory() as session:
+            session.get(models.User, admin_id).role = "admin"
+            session.commit()
+        leader, follower, record = self.attach_consensus(document["id"])
+        leader.submit_record(record)
+        proposal = leader.propose_pending()
+        vote = follower.accept_proposal(proposal.to_dict())
+        leader.accept_vote(vote.to_dict())
+
+        self.app.state.fts_services.settings = SimpleNamespace(
+            node_id="A", peers={"A": "http://a", "B": "http://b", "C": "http://c"}
+        )
+        self.app.state.fts_services.auth = object()
+        self.app.state.fts_services.state = SimpleNamespace(halted=False)
+        local_status = leader.get_status()
+        peer_client = SimpleNamespace(
+            status=AsyncMock(side_effect=[replace(local_status, node_id="B"),
+                                          PeerError("PEER_UNAVAILABLE", "offline", 503)]),
+            close=AsyncMock(),
+        )
+        with patch("app.api.main.PeerClient", return_value=peer_client):
+            nodes = self.client.get("/api/admin/nodes", headers=headers).json()["items"]
+        self.assertEqual([node["nodeId"] for node in nodes], ["A", "B", "C"])
+        self.assertTrue(nodes[0]["online"])
+        self.assertTrue(nodes[1]["online"])
+        self.assertEqual(nodes[2]["errorCode"], "PEER_UNAVAILABLE")
+        peer_client.close.assert_awaited_once()
+
+        consensus = self.client.get("/api/admin/consensus", headers=headers).json()
+        self.assertEqual(consensus["node"]["height"], 1)
+        self.assertTrue(consensus["node"]["chainValid"])
+        blocks = self.client.get(
+            "/api/admin/blocks?pageSize=1", headers=headers
+        ).json()
+        self.assertEqual((blocks["total"], blocks["items"][0]["index"]), (2, 1))
+        self.assertEqual(blocks["items"][0]["voteNodeIds"], ["A", "B"])
+        self.assertEqual(self.client.get(
+            "/api/admin/blocks?page=2&pageSize=1", headers=headers
+        ).json()["items"][0]["index"], 0)
+        detail = self.client.get("/api/admin/blocks/1", headers=headers).json()
+        self.assertEqual(detail["block"]["records"][0]["documentId"], document["id"])
+        self.assertEqual(len(detail["certificate"]["votes"]), 2)
+        self.assertEqual(self.client.get(
+            "/api/admin/blocks/2", headers=headers
+        ).status_code, 404)

@@ -1,7 +1,9 @@
+import asyncio
 import hashlib
 import logging
 import uuid
 from contextlib import asynccontextmanager
+from datetime import date, datetime, time, timezone
 from typing import Annotated
 
 import jwt
@@ -9,7 +11,7 @@ from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, StrictBool
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -30,9 +32,18 @@ from app.api.models import (
 )
 from app.api.security import create_access_token, hash_password, read_access_token, verify_password
 from app.api.storage import FileTooLargeError, clean_filename, file_path, hash_file, store_upload
-from app.consensus.contracts import ConsensusError, ErrorCode, ProofStatus, RecordProof
+from app.consensus.contracts import (
+    ConsensusError,
+    ErrorCode,
+    NodeStatus,
+    ProofStatus,
+    RecordProof,
+    RegistrationStatus,
+)
 from app.core.hashing import Blake2bHashService
 from app.core.record import Record
+from app.network.peer_client import PeerClient
+from app.network.peer_protocol import PeerError
 
 
 logger = logging.getLogger(__name__)
@@ -60,6 +71,10 @@ class LoginInput(BaseModel):
 
 class ShareInput(BaseModel):
     receiverId: str
+
+
+class UserActiveInput(BaseModel):
+    active: StrictBool
 
 
 def fail(status: int, code: str, message: str) -> None:
@@ -174,6 +189,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     UserDep = Annotated[User, Depends(current_user)]
 
+    def current_admin(user: UserDep) -> User:
+        if user.role != "admin":
+            fail(403, "FORBIDDEN", "Доступно только администратору")
+        return user
+
+    AdminDep = Annotated[User, Depends(current_admin)]
+
     def accessible_document(session: Session, document_id: str, user: User) -> Document:
         try:
             uuid.UUID(document_id)
@@ -232,6 +254,45 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             and proof.record.record_hash == transaction.record_hash
             and proof.record.file_hash == document.file_hash
         )
+
+    def network_services():
+        services = getattr(application.state, "fts_services", None)
+        if services is None:
+            fail(503, "NETWORK_UNAVAILABLE", "Состояние сети временно недоступно")
+        return services
+
+    def local_status() -> NodeStatus:
+        try:
+            return network_services().consensus.get_status()
+        except ConsensusError as exception:
+            if exception.code == ErrorCode.CHAIN_INVALID:
+                fail(409, "CHAIN_INVALID", "Локальная цепочка повреждена")
+            logger.warning("Не удалось получить состояние консенсуса: %s", exception)
+            fail(503, "NETWORK_UNAVAILABLE", "Состояние сети временно недоступно")
+
+    def local_block(index: int):
+        try:
+            return network_services().consensus.get_committed_block(index)
+        except ConsensusError as exception:
+            if exception.code == ErrorCode.CHAIN_INVALID:
+                fail(409, "CHAIN_INVALID", "Локальная цепочка повреждена")
+            logger.warning("Не удалось получить блок %s: %s", index, exception)
+            fail(503, "NETWORK_UNAVAILABLE", "Блок временно недоступен")
+
+    def node_dto(status: NodeStatus, *, halted: bool | None = None) -> dict:
+        return {
+            "nodeId": status.node_id,
+            "online": True,
+            "leader": status.node_id == status.leader_id,
+            "height": status.height,
+            "tipHash": status.tip_hash,
+            "genesisHash": status.genesis_hash,
+            "chainValid": status.chain_valid,
+            "halted": halted,
+            "pendingShown": len(status.pending_records),
+            "proposalHeight": status.current_proposal.height if status.current_proposal else None,
+            "voteNodeIds": [vote.node_id for vote in status.votes],
+        }
 
     @application.get("/health")
     def health():
@@ -333,7 +394,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise
         return document_dto(session, document, user)
 
-    def list_documents(session: Session, user: User, mode: str, q: str, page: int, page_size: int):
+    def list_documents(
+        session: Session,
+        user: User,
+        mode: str,
+        q: str,
+        page: int,
+        page_size: int,
+        registration_status: RegistrationStatus | None,
+        date_from: date | None,
+        date_to: date | None,
+    ):
+        if date_from is not None and date_to is not None and date_from > date_to:
+            fail(422, "INVALID_DATE_RANGE", "Начальная дата позже конечной")
         query = select(Document)
         if mode == "incoming":
             query = query.join(DocumentPermission).where(DocumentPermission.user_id == user.id)
@@ -345,6 +418,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ).exists())
         if q.strip():
             query = query.where(Document.filename.ilike(search_pattern(q), escape="\\"))
+        if registration_status is not None:
+            query = query.join(BlockchainTransaction).where(
+                BlockchainTransaction.status == registration_status.value
+            )
+        if date_from is not None:
+            query = query.where(Document.created_at >= datetime.combine(
+                date_from, time.min, tzinfo=timezone.utc
+            ))
+        if date_to is not None:
+            query = query.where(Document.created_at <= datetime.combine(
+                date_to, time.max, tzinfo=timezone.utc
+            ))
         total = session.scalar(select(func.count()).select_from(query.subquery())) or 0
         documents = session.scalars(
             query.order_by(Document.created_at.desc(), Document.id.desc())
@@ -358,19 +443,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @application.get("/api/documents")
-    def owned(user: UserDep, session: SessionDep, q: str = "", page: int = 1, pageSize: int = 20):
+    def owned(
+        user: UserDep, session: SessionDep, q: str = "", page: int = 1,
+        pageSize: int = 20, registrationStatus: RegistrationStatus | None = None,
+        dateFrom: date | None = None, dateTo: date | None = None,
+    ):
         page_size = min(max(pageSize, 1), MAX_DOCUMENT_PAGE_SIZE)
-        return list_documents(session, user, "owned", q, max(page, 1), page_size)
+        return list_documents(
+            session, user, "owned", q, max(page, 1), page_size,
+            registrationStatus, dateFrom, dateTo,
+        )
 
     @application.get("/api/documents/incoming")
-    def incoming(user: UserDep, session: SessionDep, q: str = "", page: int = 1, pageSize: int = 20):
+    def incoming(
+        user: UserDep, session: SessionDep, q: str = "", page: int = 1,
+        pageSize: int = 20, registrationStatus: RegistrationStatus | None = None,
+        dateFrom: date | None = None, dateTo: date | None = None,
+    ):
         page_size = min(max(pageSize, 1), MAX_DOCUMENT_PAGE_SIZE)
-        return list_documents(session, user, "incoming", q, max(page, 1), page_size)
+        return list_documents(
+            session, user, "incoming", q, max(page, 1), page_size,
+            registrationStatus, dateFrom, dateTo,
+        )
 
     @application.get("/api/documents/outgoing")
-    def outgoing(user: UserDep, session: SessionDep, q: str = "", page: int = 1, pageSize: int = 20):
+    def outgoing(
+        user: UserDep, session: SessionDep, q: str = "", page: int = 1,
+        pageSize: int = 20, registrationStatus: RegistrationStatus | None = None,
+        dateFrom: date | None = None, dateTo: date | None = None,
+    ):
         page_size = min(max(pageSize, 1), MAX_DOCUMENT_PAGE_SIZE)
-        return list_documents(session, user, "outgoing", q, max(page, 1), page_size)
+        return list_documents(
+            session, user, "outgoing", q, max(page, 1), page_size,
+            registrationStatus, dateFrom, dateTo,
+        )
 
     @application.get("/api/documents/{document_id}")
     def get_document(document_id: str, user: UserDep, session: SessionDep):
@@ -622,5 +728,173 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         item.is_read = True
         session.commit()
         return {"read": True}
+
+    @application.get("/api/admin/users")
+    def admin_users(
+        admin: AdminDep,
+        session: SessionDep,
+        q: str = "",
+        active: bool | None = None,
+        page: int = 1,
+        pageSize: int = 20,
+    ):
+        page = max(page, 1)
+        page_size = min(max(pageSize, 1), MAX_DOCUMENT_PAGE_SIZE)
+        query = select(User)
+        if q.strip():
+            pattern = search_pattern(q)
+            query = query.where(or_(
+                User.name.ilike(pattern, escape="\\"),
+                User.email.ilike(pattern, escape="\\"),
+            ))
+        if active is not None:
+            query = query.where(User.is_active.is_(active))
+        total = session.scalar(select(func.count()).select_from(query.subquery())) or 0
+        users = session.scalars(
+            query.order_by(User.created_at.desc(), User.id.desc())
+            .offset((page - 1) * page_size).limit(page_size)
+        ).all()
+        return {
+            "items": [{**user_dto(item), "createdAt": item.created_at} for item in users],
+            "total": total,
+            "page": page,
+            "pageSize": page_size,
+        }
+
+    @application.patch("/api/admin/users/{user_id}/active")
+    def admin_set_user_active(
+        user_id: str,
+        data: UserActiveInput,
+        admin: AdminDep,
+        session: SessionDep,
+    ):
+        try:
+            uuid.UUID(user_id)
+        except ValueError:
+            fail(404, "NOT_FOUND", "Пользователь не найден")
+        target = session.get(User, user_id)
+        if target is None:
+            fail(404, "NOT_FOUND", "Пользователь не найден")
+        if target.id == admin.id and not data.active:
+            fail(409, "SELF_BLOCK", "Нельзя заблокировать свой аккаунт")
+        if target.is_active != data.active:
+            target.is_active = data.active
+            session.add(AuditLog(
+                user_id=admin.id,
+                action="USER_UNBLOCK" if data.active else "USER_BLOCK",
+                details={"targetUserId": target.id},
+            ))
+            session.commit()
+        return {**user_dto(target), "createdAt": target.created_at}
+
+    @application.get("/api/admin/logs")
+    def admin_logs(
+        admin: AdminDep,
+        session: SessionDep,
+        action: str = "",
+        level: str = "",
+        page: int = 1,
+        pageSize: int = 20,
+    ):
+        page = max(page, 1)
+        page_size = min(max(pageSize, 1), MAX_DOCUMENT_PAGE_SIZE)
+        query = select(AuditLog)
+        if action.strip():
+            query = query.where(AuditLog.action == action.strip()[:60])
+        if level.strip():
+            query = query.where(AuditLog.level == level.strip()[:20])
+        total = session.scalar(select(func.count()).select_from(query.subquery())) or 0
+        logs = session.scalars(
+            query.order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+            .offset((page - 1) * page_size).limit(page_size)
+        ).all()
+        return {
+            "items": [{
+                "id": item.id,
+                "userId": item.user_id,
+                "documentId": item.document_id,
+                "nodeId": item.node_id,
+                "action": item.action,
+                "level": item.level,
+                "details": item.details,
+                "createdAt": item.created_at,
+            } for item in logs],
+            "total": total,
+            "page": page,
+            "pageSize": page_size,
+        }
+
+    @application.get("/api/admin/consensus")
+    async def admin_consensus(admin: AdminDep):
+        services = network_services()
+        status = await run_in_threadpool(local_status)
+        return {
+            "node": node_dto(status, halted=services.state.halted),
+            "networkId": status.network_id,
+            "protocolVersion": status.protocol_version,
+            "leaderId": status.leader_id,
+            "validation": status.validation.to_dict(),
+            "currentProposal": status.current_proposal.to_dict() if status.current_proposal else None,
+            "votes": [vote.to_dict() for vote in status.votes],
+        }
+
+    @application.get("/api/admin/nodes")
+    async def admin_nodes(admin: AdminDep):
+        services = network_services()
+        status = await run_in_threadpool(local_status)
+        nodes = {services.settings.node_id: node_dto(status, halted=services.state.halted)}
+        client = PeerClient(services.settings, services.auth)
+        remote_ids = [node_id for node_id in services.settings.peers
+                      if node_id != services.settings.node_id]
+
+        async def load_remote(node_id: str) -> dict:
+            try:
+                remote = await client.status(node_id)
+                return node_dto(remote)
+            except PeerError as exception:
+                return {"nodeId": node_id, "online": False, "errorCode": exception.code}
+
+        try:
+            remote_nodes = await asyncio.gather(*(load_remote(node_id) for node_id in remote_ids))
+        finally:
+            await client.close()
+        for node in remote_nodes:
+            nodes[node["nodeId"]] = node
+        return {"items": [nodes[node_id] for node_id in services.settings.peers]}
+
+    @application.get("/api/admin/blocks")
+    async def admin_blocks(admin: AdminDep, page: int = 1, pageSize: int = 20):
+        status = await run_in_threadpool(local_status)
+        if not status.chain_valid or status.height is None:
+            fail(409, "CHAIN_INVALID", "Локальная цепочка повреждена")
+        page = max(page, 1)
+        page_size = min(max(pageSize, 1), MAX_DOCUMENT_PAGE_SIZE)
+        total = status.height + 1
+        first_index = status.height - (page - 1) * page_size
+        indexes = range(first_index, max(first_index - page_size, -1), -1)
+        items = []
+        for index in indexes:
+            committed = await run_in_threadpool(local_block, index)
+            if committed is None:
+                fail(409, "CHAIN_INVALID", "Блок исчез из локальной цепочки")
+            items.append({
+                "index": committed.block.index,
+                "timestamp": committed.block.timestamp,
+                "hash": committed.block.hash,
+                "prevHash": committed.block.prev_hash,
+                "recordCount": len(committed.block.records),
+                "voteNodeIds": [vote.node_id for vote in committed.certificate.votes]
+                if committed.certificate else [],
+            })
+        return {"items": items, "total": total, "page": page, "pageSize": page_size}
+
+    @application.get("/api/admin/blocks/{index}")
+    async def admin_block(index: int, admin: AdminDep):
+        if index < 0:
+            fail(404, "NOT_FOUND", "Блок не найден")
+        committed = await run_in_threadpool(local_block, index)
+        if committed is None:
+            fail(404, "NOT_FOUND", "Блок не найден")
+        return committed.to_dict()
 
     return application

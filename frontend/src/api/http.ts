@@ -18,7 +18,12 @@ function headersFor(body?: BodyInit | null): Headers {
 }
 
 export async function request<T>(path: string, method = 'GET', body?: BodyInit): Promise<T> {
-  const response = await fetch(base + path, { method, body, headers: headersFor(body) });
+  let response: Response;
+  try {
+    response = await fetch(base + path, { method, body, headers: headersFor(body) });
+  } catch {
+    throw new Error('Нет соединения с сервером');
+  }
   if (response.status === 401 && getToken()) {
     setToken(null);
     window.dispatchEvent(new Event('fts:unauthorized'));
@@ -31,16 +36,21 @@ export async function request<T>(path: string, method = 'GET', body?: BodyInit):
 }
 
 export async function downloadFile(id: string, filename: string): Promise<void> {
-  const response = await fetch(base + `/api/documents/${id}/download`, {
-    headers: headersFor(),
-  });
+  let response: Response;
+  try {
+    response = await fetch(base + `/api/documents/${id}/download`, {
+      headers: headersFor(),
+    });
+  } catch {
+    throw new Error('Нет соединения с сервером');
+  }
   if (response.status === 401) {
     setToken(null);
     window.dispatchEvent(new Event('fts:unauthorized'));
   }
   if (!response.ok) {
     const error = await response.json().catch(() => null);
-    throw new Error(error?.detail?.message || 'Не удалось скачать файл');
+    throw new Error(error?.detail?.message || error?.message || 'Не удалось скачать файл');
   }
   const url = URL.createObjectURL(await response.blob());
   const link = document.createElement('a');
