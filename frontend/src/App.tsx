@@ -1,7 +1,7 @@
 import {useEffect, useState, type FormEvent, type ReactNode} from 'react';
-import {Bell, Download, FileCheck, Files, Inbox, LayoutDashboard, LogOut, Send, ShieldCheck, Trash2, Upload, UserRound, X} from 'lucide-react';
+import {Bell, Blocks, Download, FileCheck, Files, Inbox, LayoutDashboard, ListChecks, LogOut, Network, Send, ShieldCheck, Trash2, Upload, UserRound, Users, X} from 'lucide-react';
 import {downloadFile, getToken, request, setToken} from './api/http';
-import type {DocumentItem, HistoryItem, Notification, Page, Paged, RegistrationStatus, User, Verification} from './types';
+import type {AdminPage, AdminUser, AuditEntry, BlockDetail, BlockSummary, ConsensusSummary, DocumentItem, HistoryItem, NodeSummary, Notification, Page, Paged, RegistrationStatus, User, Verification} from './types';
 
 const LIST_PAGE_SIZE = 20;
 
@@ -14,6 +14,17 @@ const navigation: {page:Page; title:string; icon:typeof Files}[] = [
   {page:'notifications', title:'Уведомления', icon:Bell},
   {page:'profile', title:'Профиль', icon:UserRound},
 ];
+
+const adminNavigation: {page:AdminPage; title:string; icon:typeof Files}[] = [
+  {page:'admin-users', title:'Пользователи', icon:Users},
+  {page:'admin-logs', title:'Журнал действий', icon:ListChecks},
+  {page:'admin-nodes', title:'Ноды и консенсус', icon:Network},
+  {page:'admin-blocks', title:'Цепочка блоков', icon:Blocks},
+];
+
+function isAdminPage(page:Page): page is AdminPage {
+  return page.startsWith('admin-');
+}
 
 function Button({children, onClick, primary=false, danger=false, disabled=false, type='button'}:{children:ReactNode; onClick?:()=>void; primary?:boolean; danger?:boolean; disabled?:boolean; type?:'button'|'submit'}) {
   return <button type={type} className={`btn ${primary?'primary':''} ${danger?'danger':''}`} onClick={onClick} disabled={disabled}>{children}</button>;
@@ -39,7 +50,7 @@ function formatSize(bytes:number) {
   return bytes < 1024 ? `${bytes} Б` : bytes < 1048576 ? `${(bytes/1024).toFixed(1)} КБ` : `${(bytes/1048576).toFixed(1)} МБ`;
 }
 
-function formatDate(value:string) {
+function formatDate(value:string|number) {
   return new Date(value).toLocaleString('ru-RU');
 }
 
@@ -88,6 +99,148 @@ function Auth({onSuccess, onError}:{onSuccess:(user:User, token:string)=>void; o
     </form>
     <p className="space muted">{register?'Уже есть аккаунт?':'Нет аккаунта?'} <button className="text-button" onClick={()=>setRegister(!register)}>{register?'Войти':'Регистрация'}</button></p>
   </div><div className="auth-hero"><ShieldCheck size={70}/><h1>Ваши документы в одном месте.</h1><p>Загружайте файлы и предоставляйте доступ другим пользователям. Статус регистрации хеша виден у каждого документа.</p></div></div>;
+}
+
+function AdminPager({page,total,onChange}:{page:number;total:number;onChange:(page:number)=>void}) {
+  if(total<=LIST_PAGE_SIZE) return null;
+  const lastPage = Math.ceil(total/LIST_PAGE_SIZE);
+  return <div className="pager"><span>Найдено: {total}. Страница {page} из {lastPage}</span><div className="actions">
+    <Button disabled={page<=1} onClick={()=>onChange(page-1)}>Назад</Button>
+    <Button disabled={page>=lastPage} onClick={()=>onChange(page+1)}>Далее</Button>
+  </div></div>;
+}
+
+function AdminPanel({page,currentUserId}:{page:AdminPage;currentUserId:string}) {
+  const [users, setUsers] = useState<AdminUser[]>([]);
+  const [logs, setLogs] = useState<AuditEntry[]>([]);
+  const [nodes, setNodes] = useState<NodeSummary[]>([]);
+  const [consensus, setConsensus] = useState<ConsensusSummary|null>(null);
+  const [blocks, setBlocks] = useState<BlockSummary[]>([]);
+  const [selectedBlock, setSelectedBlock] = useState<BlockDetail|null>(null);
+  const [selectedBlockIndex, setSelectedBlockIndex] = useState<number|null>(null);
+  const [search, setSearch] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeFilter, setActiveFilter] = useState('');
+  const [actionFilter, setActionFilter] = useState('');
+  const [levelFilter, setLevelFilter] = useState('');
+  const [pageNumber, setPageNumber] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [actionBusy, setActionBusy] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [blockLoading, setBlockLoading] = useState(false);
+  const [blockError, setBlockError] = useState('');
+  const [revision, setRevision] = useState(0);
+
+  useEffect(()=>{
+    const timer = window.setTimeout(()=>setSearchQuery(search),250);
+    return ()=>window.clearTimeout(timer);
+  },[search]);
+
+  useEffect(()=>{
+    let active = true;
+    async function refresh(showLoading = false) {
+      if(showLoading) {setLoading(true);setError('');}
+      try {
+        if(page==='admin-users') {
+          const query = new URLSearchParams({q:searchQuery,page:String(pageNumber),pageSize:String(LIST_PAGE_SIZE)});
+          if(activeFilter) query.set('active',activeFilter);
+          const result = await request<Paged<AdminUser>>(`/api/admin/users?${query}`);
+          if(active) {setUsers(result.items);setTotal(result.total);setError('');}
+        } else if(page==='admin-logs') {
+          const query = new URLSearchParams({page:String(pageNumber),pageSize:String(LIST_PAGE_SIZE)});
+          if(actionFilter.trim()) query.set('action',actionFilter.trim());
+          if(levelFilter) query.set('level',levelFilter);
+          const result = await request<Paged<AuditEntry>>(`/api/admin/logs?${query}`);
+          if(active) {setLogs(result.items);setTotal(result.total);setError('');}
+        } else if(page==='admin-nodes') {
+          const [nodeResult,consensusResult] = await Promise.all([
+            request<{items:NodeSummary[]}>('/api/admin/nodes'),
+            request<ConsensusSummary>('/api/admin/consensus'),
+          ]);
+          if(active) {setNodes(nodeResult.items);setConsensus(consensusResult);setError('');}
+        } else {
+          const query = new URLSearchParams({page:String(pageNumber),pageSize:String(LIST_PAGE_SIZE)});
+          const result = await request<Paged<BlockSummary>>(`/api/admin/blocks?${query}`);
+          if(active) {setBlocks(result.items);setTotal(result.total);setError('');}
+        }
+      } catch(failure) {
+        if(active) setError((failure as Error).message);
+      } finally {
+        if(active && showLoading) setLoading(false);
+      }
+    }
+    void refresh(true);
+    const interval = page==='admin-nodes'||page==='admin-blocks'
+      ? window.setInterval(()=>void refresh(),5000) : null;
+    return ()=>{active=false;if(interval!==null)window.clearInterval(interval);};
+  },[page,searchQuery,activeFilter,actionFilter,levelFilter,pageNumber,revision]);
+
+  async function changeUserActive(target:AdminUser) {
+    setActionBusy(target.id);
+    setActionError('');
+    try {
+      const updated = await request<AdminUser>(
+        `/api/admin/users/${target.id}/active`, 'PATCH', JSON.stringify({active:!target.active})
+      );
+      setUsers(items=>items.map(item=>item.id===updated.id?updated:item));
+      setRevision(value=>value+1);
+    } catch(failure) {
+      setActionError((failure as Error).message);
+    } finally {
+      setActionBusy('');
+    }
+  }
+
+  async function openBlock(index:number) {
+    setSelectedBlockIndex(index);
+    setSelectedBlock(null);
+    setBlockLoading(true);
+    setBlockError('');
+    try {
+      setSelectedBlock(await request<BlockDetail>(`/api/admin/blocks/${index}`));
+    } catch(failure) {
+      setBlockError((failure as Error).message);
+    } finally {
+      setBlockLoading(false);
+    }
+  }
+
+  const refreshButton = <Button onClick={()=>setRevision(value=>value+1)}>Обновить</Button>;
+  return <>
+    <div className="actions admin-actions">{refreshButton}</div>
+    {page==='admin-users'&&<div className="toolbar">
+      <input className="search" aria-label="Поиск пользователя" placeholder="Имя или email" value={search} onChange={event=>{setSearch(event.target.value);setPageNumber(1);}}/>
+      <select className="filter-control" aria-label="Состояние пользователя" value={activeFilter} onChange={event=>{setActiveFilter(event.target.value);setPageNumber(1);}}><option value="">Все</option><option value="true">Активные</option><option value="false">Заблокированные</option></select>
+    </div>}
+    {page==='admin-logs'&&<div className="toolbar">
+      <input className="search" aria-label="Действие" placeholder="Действие, например USER_BLOCK" value={actionFilter} onChange={event=>{setActionFilter(event.target.value);setPageNumber(1);}}/>
+      <select className="filter-control" aria-label="Уровень события" value={levelFilter} onChange={event=>{setLevelFilter(event.target.value);setPageNumber(1);}}><option value="">Все уровни</option><option value="info">Информация</option><option value="warning">Предупреждение</option><option value="error">Ошибка</option></select>
+    </div>}
+    {error&&<div className="notice error section" role="alert"><span>{error}</span>{refreshButton}</div>}
+    {actionError&&<div className="notice error section" role="alert">{actionError}</div>}
+    {loading?<div className="card empty" role="status">Загрузка данных…</div>:!error&&<>
+      {page==='admin-users'&&<><section className="table-card"><div className="table-scroll"><table><thead><tr><th>Имя</th><th>Email</th><th>Роль</th><th>Состояние</th><th>Создан</th><th>Действие</th></tr></thead><tbody>
+        {users.map(item=><tr key={item.id}><td>{item.name}</td><td>{item.email}</td><td>{item.role==='admin'?'Администратор':'Пользователь'}</td><td><span className={`tag ${item.active?'ok':'bad'}`}>{item.active?'Активен':'Заблокирован'}</span></td><td>{formatDate(item.createdAt)}</td><td>{item.id!==currentUserId&&<Button disabled={!!actionBusy} danger={item.active} onClick={()=>void changeUserActive(item)}>{actionBusy===item.id?'Подождите…':item.active?'Заблокировать':'Разблокировать'}</Button>}</td></tr>)}
+      </tbody></table></div>{users.length===0&&<div className="empty">Пользователи не найдены</div>}</section><AdminPager page={pageNumber} total={total} onChange={setPageNumber}/></>}
+      {page==='admin-logs'&&<><section className="table-card"><div className="table-scroll"><table><thead><tr><th>Время</th><th>Действие</th><th>Уровень</th><th>Пользователь</th><th>Документ</th><th>Нода</th><th>Детали</th></tr></thead><tbody>
+        {logs.map(item=><tr key={item.id}><td>{formatDate(item.createdAt)}</td><td>{item.action}</td><td>{item.level}</td><td>{item.userId||'—'}</td><td>{item.documentId||'—'}</td><td>{item.nodeId||'—'}</td><td className="admin-details">{JSON.stringify(item.details)}</td></tr>)}
+      </tbody></table></div>{logs.length===0&&<div className="empty">Событий нет</div>}</section><AdminPager page={pageNumber} total={total} onChange={setPageNumber}/></>}
+      {page==='admin-nodes'&&<>
+        <div className="grid3">{nodes.map(node=><section className="card" key={node.nodeId}><div className="split"><h2>Нода {node.nodeId}</h2><span className={`tag ${node.online?'ok':'bad'}`}>{node.online?'На связи':'Недоступна'}</span></div>
+          {node.online?<><div className="kv"><span>Роль</span><strong>{node.leader?'Лидер':'Участник'}</strong></div><div className="kv"><span>Высота</span><strong>{node.height??'—'}</strong></div><div className="kv"><span>Цепочка</span><strong>{node.chainValid?'Валидна':'Повреждена'}</strong></div><div className="kv"><span>Ожидающие в ответе</span><strong>{node.pendingShown??0}</strong></div><div className="kv"><span>Предложение</span><strong>{node.proposalHeight??'—'}</strong></div>{node.halted!==null&&node.halted!==undefined&&<div className="kv"><span>Сеть остановлена</span><strong>{node.halted?'Да':'Нет'}</strong></div>}<p className="muted small section">Хеш вершины</p><div className="hash">{node.tipHash||'—'}</div></>:<p className="notice error section">{node.errorCode||'Нет ответа от ноды'}</p>}
+        </section>)}</div>
+        {consensus&&<section className="card section"><h2>Консенсус ноды {consensus.node.nodeId}</h2><div className="kv"><span>Сеть</span><strong>{consensus.networkId} · протокол {consensus.protocolVersion}</strong></div><div className="kv"><span>Лидер</span><strong>{consensus.leaderId}</strong></div><div className="kv"><span>Текущее предложение</span><strong>{consensus.currentProposal?.height??'Нет'}</strong></div><div className="kv"><span>Голоса</span><strong>{consensus.votes.map(vote=>vote.nodeId).join(', ')||'Нет'}</strong></div>{consensus.validation.issues.map((issue,index)=><p className="notice error section" key={index}>{issue.code}: {issue.message}</p>)}</section>}
+      </>}
+      {page==='admin-blocks'&&<><section className="table-card"><div className="table-scroll"><table><thead><tr><th>Блок</th><th>Время</th><th>Записи</th><th>Голоса</th><th>Хеш</th></tr></thead><tbody>
+        {blocks.map(block=><tr key={block.index}><td><button className="doc-name-btn" onClick={()=>void openBlock(block.index)}>#{block.index}</button></td><td>{formatDate(block.timestamp)}</td><td>{block.recordCount}</td><td>{block.voteNodeIds.join(', ')||'Genesis'}</td><td><code title={block.hash}>{block.hash.slice(0,20)}…</code></td></tr>)}
+      </tbody></table></div>{blocks.length===0&&<div className="empty">Блоков нет</div>}</section><AdminPager page={pageNumber} total={total} onChange={setPageNumber}/></>}
+    </>}
+    {selectedBlockIndex!==null&&page==='admin-blocks'&&<section className="card section"><h2>Блок #{selectedBlockIndex}</h2>
+      {blockLoading?<p className="muted section" role="status">Загрузка блока…</p>:blockError?<p className="notice error section" role="alert">{blockError}</p>:selectedBlock&&<><div className="kv"><span>Время</span><strong>{formatDate(selectedBlock.block.timestamp)}</strong></div><p className="muted small section">Хеш блока</p><div className="hash">{selectedBlock.block.hash}</div><p className="muted small">Предыдущий хеш</p><div className="hash">{selectedBlock.block.prevHash}</div><h3 className="section-title">Записи ({selectedBlock.block.records.length})</h3>{selectedBlock.block.records.length===0&&<p className="muted">Genesis</p>}{selectedBlock.block.records.map(record=><div className="admin-record" key={record.recordId}><div className="kv"><span>ID документа</span><strong>{record.documentId}</strong></div><p className="muted small">Хеш файла</p><div className="hash">{record.fileHash}</div><p className="muted small">Хеш записи</p><div className="hash">{record.recordHash}</div></div>)}<h3 className="section-title">Сертификат</h3>{selectedBlock.certificate?<><p className="muted small">Предложение: {selectedBlock.certificate.proposalId}</p><p className="space">Голоса: {selectedBlock.certificate.votes.map(vote=>vote.nodeId).join(', ')}</p></>:<p className="muted">Genesis без сертификата</p>}</>}
+    </section>}
+  </>;
 }
 
 export default function App() {
@@ -153,7 +306,7 @@ export default function App() {
   },[dialog,receiverSearch]);
 
   useEffect(()=>{
-    if(!user) return;
+    if(!user || isAdminPage(page)) return;
     let active = true;
     async function refresh(showLoading = false) {
       if(showLoading && active) {setContentLoading(true);setContentError('');}
@@ -252,10 +405,22 @@ export default function App() {
     setPage('dashboard');
   }
 
+  function navigate(nextPage:Page) {
+    setPage(nextPage);
+    setSearch('');
+    setListPage(1);
+    setRegistrationFilter('');
+    setDateFrom('');
+    setDateTo('');
+    setContentError('');
+    setOperationError('');
+    setVerification(null);
+  }
+
   if(authLoading) return <div className="app"><p className="content">Загрузка…</p></div>;
   if(!user) return <div className={'app '+(dark?'dark':'')}><Auth onSuccess={(account,token)=>{setToken(token);setUser(account);}} onError={setMessage}/>{message&&<div className="toast" role="status">{message}</div>}</div>;
 
-  const pageTitle = navigation.find(item=>item.page===page)?.title || 'Обзор';
+  const pageTitle = [...navigation,...adminNavigation].find(item=>item.page===page)?.title || 'Обзор';
   const owned = documents.filter(document=>document.ownerId===user.id);
   const confirmed = owned.filter(document=>document.registrationStatus==='CONFIRMED');
 
@@ -263,12 +428,13 @@ export default function App() {
     <aside className="sidebar">
       <div className="brand"><div className="brand-icon"><ShieldCheck size={24}/></div><div><b>fts<span>.</span></b><small>File Transfer Service</small></div></div>
       <div className="nav-label">Рабочее пространство</div>
-      {navigation.map(({page:itemPage,title,icon:Icon})=><button key={itemPage} title={title} className={'nav '+(page===itemPage?'active':'')} onClick={()=>{setPage(itemPage);setSearch('');setListPage(1);setRegistrationFilter('');setDateFrom('');setDateTo('');setContentError('');setOperationError('');setVerification(null);}}><Icon size={18}/><span>{title}</span></button>)}
+      {navigation.map(({page:itemPage,title,icon:Icon})=><button key={itemPage} title={title} className={'nav '+(page===itemPage?'active':'')} onClick={()=>navigate(itemPage)}><Icon size={18}/><span>{title}</span></button>)}
+      {user.role==='admin'&&<><div className="nav-label">Администрирование</div>{adminNavigation.map(({page:itemPage,title,icon:Icon})=><button key={itemPage} title={title} className={'nav '+(page===itemPage?'active':'')} onClick={()=>navigate(itemPage)}><Icon size={18}/><span>{title}</span></button>)}</>}
       <div className="sidebar-bottom"><button className="nav" onClick={signOut}><LogOut size={18}/><span>Выйти</span></button></div>
     </aside>
-    <main className="workspace"><header className="topbar"><div className="breadcrumbs">FTS / <strong>{pageTitle}</strong></div><div className="top-actions"><button className="icon-btn" title="Тема" onClick={()=>setDark(!dark)}>◐</button><button className="profile-btn" onClick={()=>setPage('profile')}><div className="avatar">{user.name[0]}</div><strong>{user.name}</strong></button></div></header>
+    <main className="workspace"><header className="topbar"><div className="breadcrumbs">FTS / <strong>{pageTitle}</strong></div><div className="top-actions"><button className="icon-btn" title="Тема" onClick={()=>setDark(!dark)}>◐</button><button className="profile-btn" onClick={()=>navigate('profile')}><div className="avatar">{user.name[0]}</div><strong>{user.name}</strong></button></div></header>
       <div className="content">
-         <div className="heading"><div><h1>{pageTitle}</h1><p>{page==='dashboard'?'Ваши файлы и действия':page==='profile'?'Данные учётной записи':'Работа с файлами'}</p></div>{(page==='dashboard'||page==='documents')&&<Button primary onClick={()=>{setOperationError('');setDialog('upload');}}><Upload size={16}/> Загрузить файл</Button>}</div>
+         <div className="heading"><div><h1>{pageTitle}</h1><p>{isAdminPage(page)?'Реальные данные сервиса':page==='dashboard'?'Ваши файлы и действия':page==='profile'?'Данные учётной записи':'Работа с файлами'}</p></div>{(page==='dashboard'||page==='documents')&&<Button primary onClick={()=>{setOperationError('');setDialog('upload');}}><Upload size={16}/> Загрузить файл</Button>}</div>
         {page==='dashboard'&&<><div className="grid3"><section className="card"><div className="stat-label">Мои документы</div><div className="stat-value">{total}</div></section><section className="card"><div className="stat-label">Подтверждены среди показанных</div><div className="stat-value">{confirmed.length}</div></section><section className="card"><div className="stat-label">Ожидают среди показанных</div><div className="stat-value">{owned.filter(document=>document.registrationStatus!=='CONFIRMED').length}</div></section></div><h2 className="section-title">Последние документы</h2></>}
         {(page==='dashboard'||page==='documents'||page==='incoming'||page==='outgoing')&&<>
            {page!=='dashboard'&&<div className="toolbar">
@@ -301,6 +467,7 @@ export default function App() {
           <OperationFeedback operation={operation} error={operationError}/>
         </section>}
         {page==='profile'&&<section className="card"><h2>{user.name}</h2><p className="muted space">{user.email}</p><p className="space">Роль: {user.role==='admin'?'администратор':'пользователь'}</p><div className="section"><Button onClick={signOut}>Выйти</Button></div></section>}
+        {user.role==='admin'&&isAdminPage(page)&&<AdminPanel key={page} page={page} currentUserId={user.id}/>}
       </div>
     </main>
   </div>

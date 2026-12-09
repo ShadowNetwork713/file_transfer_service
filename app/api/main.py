@@ -377,16 +377,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             file_hash=file_hash,
         )
         record = Record.create(document.id, file_hash, Blake2bHashService())
-        session.add(document)
-        session.add(BlockchainTransaction(
-            document_id=document.id,
-            record_id=record.record_id,
-            record_hash=record.record_hash,
-            status="PENDING",
-        ))
-        session.add(RegistrationOutbox(document_id=document.id, payload=record.to_dict()))
-        add_log(session, user.id, document.id, "UPLOAD")
         try:
+            session.add(document)
+            session.flush()
+            session.add(BlockchainTransaction(
+                document_id=document.id,
+                record_id=record.record_id,
+                record_hash=record.record_hash,
+                status="PENDING",
+            ))
+            session.add(RegistrationOutbox(document_id=document.id, payload=record.to_dict()))
+            add_log(session, user.id, document.id, "UPLOAD")
             session.commit()
         except Exception:
             session.rollback()
