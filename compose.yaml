@@ -1,10 +1,27 @@
 x-backend-environment: &backend_environment
-  DATABASE_URL: postgresql+psycopg://fts:${POSTGRES_PASSWORD}@postgres:5432/fts
+  DATABASE_URL: postgresql+psycopg://fts:${POSTGRES_PASSWORD}@postgres:5432/fts?connect_timeout=5
   JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
   JWT_TTL_SECONDS: ${JWT_TTL_SECONDS:-86400}
   CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
   FILE_STORAGE_PATH: /service/storage/files
   MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-52428800}
+  NETWORK_ID: fts-v2
+  PROTOCOL_VERSION: "2"
+  LEADER_ID: A
+  PEERS: '{"A":"http://node-a:8000","B":"http://node-b:8000","C":"http://node-c:8000"}'
+  CHAIN_SQLITE_PATH: /service/data/node/chain.sqlite
+  NODE_PRIVATE_KEY_PATH: /run/secrets/node_private
+  TRUSTED_PUBLIC_KEYS: '{"A":"/run/secrets/public_a","B":"/run/secrets/public_b","C":"/run/secrets/public_c"}'
+  PEER_HTTP_TIMEOUT: ${PEER_HTTP_TIMEOUT:-5}
+  PEER_RETRIES: ${PEER_RETRIES:-2}
+  PEER_RETRY_BACKOFF: ${PEER_RETRY_BACKOFF:-0.2}
+  PEER_CLOCK_SKEW_MS: ${PEER_CLOCK_SKEW_MS:-30000}
+  PEER_MAX_BODY_BYTES: ${PEER_MAX_BODY_BYTES:-4194304}
+  SYNC_INTERVAL: ${SYNC_INTERVAL:-3}
+  OUTBOX_INTERVAL: ${OUTBOX_INTERVAL:-1}
+  CONSENSUS_INTERVAL: ${CONSENSUS_INTERVAL:-1}
+  RECONCILIATION_INTERVAL: ${RECONCILIATION_INTERVAL:-5}
+  OUTBOX_LEASE_SECONDS: ${OUTBOX_LEASE_SECONDS:-60}
 
 services:
   postgres:
@@ -21,9 +38,17 @@ services:
       timeout: 3s
       retries: 20
 
+  migrate:
+    build: .
+    command: alembic upgrade head
+    environment: *backend_environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   node-a:
     build: .
-    command: sh -c "alembic upgrade head && uvicorn app.api.main:create_app --factory --host 0.0.0.0 --port 8000"
+    command: &node_command ["uvicorn", "app.network.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
     environment:
       <<: *backend_environment
       NODE_ID: A
@@ -32,11 +57,19 @@ services:
     volumes:
       - files_data:/service/storage/files
       - node_a_data:/service/data/node
+    secrets:
+      - source: private_a
+        target: node_private
+      - public_a
+      - public_b
+      - public_c
     ports:
       - "127.0.0.1:8001:8000"
-    depends_on:
+    depends_on: &node_dependencies
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck: &backend_health
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
       interval: 5s
@@ -45,32 +78,42 @@ services:
 
   node-b:
     build: .
+    command: *node_command
     environment:
       <<: *backend_environment
       NODE_ID: B
     volumes:
       - files_data:/service/storage/files
       - node_b_data:/service/data/node
+    secrets:
+      - source: private_b
+        target: node_private
+      - public_a
+      - public_b
+      - public_c
     ports:
       - "127.0.0.1:8002:8000"
-    depends_on:
-      node-a:
-        condition: service_healthy
+    depends_on: *node_dependencies
     healthcheck: *backend_health
 
   node-c:
     build: .
+    command: *node_command
     environment:
       <<: *backend_environment
       NODE_ID: C
     volumes:
       - files_data:/service/storage/files
       - node_c_data:/service/data/node
+    secrets:
+      - source: private_c
+        target: node_private
+      - public_a
+      - public_b
+      - public_c
     ports:
       - "127.0.0.1:8003:8000"
-    depends_on:
-      node-a:
-        condition: service_healthy
+    depends_on: *node_dependencies
     healthcheck: *backend_health
 
   frontend:
@@ -90,3 +133,17 @@ volumes:
   node_a_data:
   node_b_data:
   node_c_data:
+
+secrets:
+  private_a:
+    file: ${FTS_KEYS_DIR:-./secrets/nodes}/A.key
+  public_a:
+    file: ${FTS_KEYS_DIR:-./secrets/nodes}/A.pub
+  private_b:
+    file: ${FTS_KEYS_DIR:-./secrets/nodes}/B.key
+  public_b:
+    file: ${FTS_KEYS_DIR:-./secrets/nodes}/B.pub
+  private_c:
+    file: ${FTS_KEYS_DIR:-./secrets/nodes}/C.key
+  public_c:
+    file: ${FTS_KEYS_DIR:-./secrets/nodes}/C.pub
