@@ -1,16 +1,25 @@
 import hashlib
+import sqlite3
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 try:
     from fastapi.testclient import TestClient
-    from sqlalchemy import create_engine
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from sqlalchemy import create_engine, select
 
     from app.api.config import Settings
     from app.api.database import Base
     from app.api.main import create_app
     from app.api import models  # noqa: F401
+    from app.api.models import BlockchainTransaction, Document, RegistrationOutbox
+    from app.consensus.service import ConsensusService, NodeConfig
 except ModuleNotFoundError:
     TestClient = None
 
@@ -34,11 +43,36 @@ class ApiFlowTest(unittest.TestCase):
         schema_engine.dispose()
         self.app = create_app(settings)
         self.client = TestClient(self.app)
+        self.consensus_nodes = {}
 
     def tearDown(self):
         self.client.close()
+        for node in self.consensus_nodes.values():
+            node.close()
         self.app.state.session_factory.kw["bind"].dispose()
         self.temporary.cleanup()
+
+    def attach_consensus(self, document_id):
+        with self.app.state.session_factory() as session:
+            record = session.scalar(select(RegistrationOutbox).where(
+                RegistrationOutbox.document_id == document_id
+            )).payload
+
+        private_keys = {node_id: Ed25519PrivateKey.generate() for node_id in "ABC"}
+        public_keys = {
+            node_id: key.public_key() for node_id, key in private_keys.items()
+        }
+        for node_id in "AB":
+            self.consensus_nodes[node_id] = ConsensusService(
+                NodeConfig(node_id, Path(self.temporary.name) / f"{node_id}.sqlite"),
+                private_keys[node_id],
+                public_keys,
+            )
+
+        leader = self.consensus_nodes["A"]
+        follower = self.consensus_nodes["B"]
+        self.app.state.fts_services = SimpleNamespace(consensus=leader)
+        return leader, follower, record
 
     def register_and_login(self, name, email):
         password = "secret-password-123"
@@ -134,3 +168,293 @@ class ApiFlowTest(unittest.TestCase):
         self.assertEqual(self.client.get(
             "/api/users/me", headers=headers
         ).status_code, 401)
+
+    def test_concurrent_registration_uses_email_unique_constraint(self):
+        barrier = threading.Barrier(2)
+
+        def register():
+            with TestClient(self.app) as client:
+                barrier.wait()
+                return client.post("/api/auth/register", json={
+                    "name": "Пользователь",
+                    "email": "parallel@example.com",
+                    "password": "secret-password-123",
+                }).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            requests = [executor.submit(register) for _ in range(2)]
+            results = [request.result() for request in requests]
+
+        self.assertEqual(sorted(results), [201, 409])
+
+    def test_search_and_pagination_keep_results_private(self):
+        _, owner_headers = self.register_and_login("Владелец", "owner@example.com")
+        receiver_id, receiver_headers = self.register_and_login(
+            "Имя_один", "receiver@example.com"
+        )
+        _, outsider_headers = self.register_and_login("Имядва", "outsider@example.com")
+
+        document_ids = []
+        for filename in ("report_1.txt", "reportA1.txt", "100%.txt"):
+            response = self.client.post(
+                "/api/documents",
+                headers=owner_headers,
+                files={"file": (filename, b"content")},
+            )
+            self.assertEqual(response.status_code, 201)
+            document_ids.append(response.json()["id"])
+
+        first_page = self.client.get(
+            "/api/documents?page=1&pageSize=2", headers=owner_headers
+        ).json()
+        second_page = self.client.get(
+            "/api/documents?page=2&pageSize=2", headers=owner_headers
+        ).json()
+        self.assertEqual((first_page["total"], first_page["pageSize"]), (3, 2))
+        self.assertEqual(len(first_page["items"]), 2)
+        self.assertEqual(len(second_page["items"]), 1)
+        self.assertEqual(
+            {item["id"] for item in first_page["items"] + second_page["items"]},
+            set(document_ids),
+        )
+        self.assertEqual(self.client.get(
+            "/api/documents?q=%25", headers=owner_headers
+        ).json()["total"], 1)
+        self.assertEqual(self.client.get(
+            "/api/documents?q=_", headers=owner_headers
+        ).json()["total"], 1)
+        self.assertEqual(self.client.get(
+            "/api/documents", headers=outsider_headers
+        ).json()["total"], 0)
+
+        users = self.client.get(
+            "/api/users/search?q=_&pageSize=1", headers=owner_headers
+        ).json()
+        self.assertEqual((users["total"], users["pageSize"]), (1, 1))
+        self.assertEqual(users["items"][0]["id"], receiver_id)
+
+        self.assertEqual(self.client.post(
+            f"/api/documents/{document_ids[0]}/share",
+            headers=owner_headers,
+            json={"receiverId": receiver_id},
+        ).status_code, 200)
+        self.assertEqual(self.client.get(
+            "/api/documents/outgoing", headers=owner_headers
+        ).json()["total"], 1)
+        self.assertEqual(self.client.get(
+            "/api/documents/incoming", headers=receiver_headers
+        ).json()["total"], 1)
+
+    def test_concurrent_share_creates_one_permission_and_notification(self):
+        _, owner_headers = self.register_and_login("Владелец", "owner@example.com")
+        receiver_id, receiver_headers = self.register_and_login(
+            "Получатель", "receiver@example.com"
+        )
+        document = self.client.post(
+            "/api/documents", headers=owner_headers,
+            files={"file": ("photo.jpg", b"content")},
+        ).json()
+        barrier = threading.Barrier(2)
+
+        def share():
+            with TestClient(self.app) as client:
+                barrier.wait()
+                return client.post(
+                    f"/api/documents/{document['id']}/share",
+                    headers=owner_headers,
+                    json={"receiverId": receiver_id},
+                ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            requests = [executor.submit(share) for _ in range(2)]
+            results = [request.result() for request in requests]
+
+        self.assertEqual(results, [200, 200])
+        self.assertEqual(self.client.get(
+            "/api/documents/incoming", headers=receiver_headers
+        ).json()["total"], 1)
+        self.assertEqual(len(self.client.get(
+            "/api/notifications", headers=receiver_headers
+        ).json()["items"]), 1)
+
+    def test_delete_rename_error_keeps_document_active(self):
+        _, headers = self.register_and_login("Владелец", "owner@example.com")
+        document = self.client.post(
+            "/api/documents", headers=headers,
+            files={"file": ("photo.jpg", b"content")},
+        ).json()
+
+        with (
+            patch.object(Path, "replace", side_effect=OSError("storage offline")),
+            patch("app.api.main.logger"),
+        ):
+            response = self.client.delete(
+                f"/api/documents/{document['id']}", headers=headers
+            )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["code"], "FILE_UNAVAILABLE")
+        self.assertEqual(self.client.get(
+            f"/api/documents/{document['id']}", headers=headers
+        ).json()["status"], "ACTIVE")
+        self.assertEqual(self.client.get(
+            f"/api/documents/{document['id']}/download", headers=headers
+        ).content, b"content")
+
+    def test_delete_cleanup_error_can_be_retried(self):
+        _, headers = self.register_and_login("Владелец", "owner@example.com")
+        document = self.client.post(
+            "/api/documents", headers=headers,
+            files={"file": ("photo.jpg", b"content")},
+        ).json()
+        from app.api.models import Document
+
+        with self.app.state.session_factory() as session:
+            storage_key = session.get(Document, document["id"]).storage_key
+        removed_path = Path(self.temporary.name) / "files" / f".deleted-{storage_key}"
+
+        with (
+            patch.object(Path, "unlink", side_effect=OSError("cleanup offline")),
+            patch("app.api.main.logger"),
+        ):
+            response = self.client.delete(
+                f"/api/documents/{document['id']}", headers=headers
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(removed_path.exists())
+        self.assertEqual(self.client.delete(
+            f"/api/documents/{document['id']}", headers=headers
+        ).status_code, 200)
+        self.assertFalse(removed_path.exists())
+
+    def test_verify_rejects_large_file_and_unauthorized_access(self):
+        _, owner_headers = self.register_and_login("Владелец", "owner@example.com")
+        _, outsider_headers = self.register_and_login("Другой", "other@example.com")
+        document = self.client.post(
+            "/api/documents", headers=owner_headers,
+            files={"file": ("..\\photo.jpg", b"content")},
+        ).json()
+        self.assertEqual(document["name"], "photo.jpg")
+        endpoint = f"/api/documents/{document['id']}/verify"
+        self.assertEqual(self.client.post(
+            endpoint, headers=outsider_headers,
+            files={"file": ("photo.jpg", b"content")},
+        ).status_code, 404)
+        self.assertEqual(self.client.post(
+            endpoint, headers=owner_headers,
+            files={"file": ("photo.jpg", b"x" * 1025)},
+        ).status_code, 413)
+
+    def test_confirmed_proof_verifies_bytes_and_download(self):
+        _, headers = self.register_and_login("Владелец", "owner@example.com")
+        content = b"original bytes"
+        document = self.client.post(
+            "/api/documents", headers=headers,
+            files={"file": ("photo.jpg", content)},
+        ).json()
+        endpoint = f"/api/documents/{document['id']}"
+        leader, follower, record = self.attach_consensus(document["id"])
+
+        pending = self.client.post(
+            f"{endpoint}/verify", headers=headers,
+            files={"file": ("photo.jpg", content)},
+        ).json()
+        self.assertEqual(pending["status"], "NOT_CONFIRMED")
+
+        leader.submit_record(record)
+        proposed = self.client.post(
+            f"{endpoint}/verify", headers=headers,
+            files={"file": ("photo.jpg", content)},
+        ).json()
+        self.assertEqual(proposed["status"], "NOT_CONFIRMED")
+        proposal = leader.propose_pending()
+        vote = follower.accept_proposal(proposal.to_dict())
+        committed = leader.accept_vote(vote.to_dict())
+
+        before_reconciliation = self.client.post(
+            f"{endpoint}/verify", headers=headers,
+            files={"file": ("photo.jpg", content)},
+        ).json()
+        self.assertEqual(before_reconciliation["status"], "VALID")
+
+        with self.app.state.session_factory() as session:
+            transaction = session.scalar(select(BlockchainTransaction).where(
+                BlockchainTransaction.document_id == document["id"]
+            ))
+            transaction.status = "CONFIRMED"
+            transaction.block_index = committed.committed.block.index
+            transaction.block_hash = committed.committed.block.hash
+            session.commit()
+
+        valid = self.client.post(
+            f"{endpoint}/verify", headers=headers,
+            files={"file": ("photo.jpg", content)},
+        ).json()
+        self.assertEqual(valid["status"], "VALID")
+        self.assertEqual(valid["registeredHash"], document["fileHash"])
+        self.assertEqual(valid["blockIndex"], 1)
+        self.assertEqual(valid["recordHash"], record["recordHash"])
+
+        altered = self.client.post(
+            f"{endpoint}/verify", headers=headers,
+            files={"file": ("photo.jpg", content + b"! ")},
+        ).json()
+        self.assertEqual(altered["status"], "INVALID")
+        self.assertEqual(self.client.get(
+            f"{endpoint}/download", headers=headers
+        ).content, content)
+
+        self.app.state.fts_services.state = SimpleNamespace(halted=True)
+        halted = self.client.post(
+            f"{endpoint}/verify", headers=headers,
+            files={"file": ("photo.jpg", content)},
+        )
+        self.assertEqual(halted.status_code, 503)
+        self.assertEqual(halted.json()["code"], "NETWORK_HALTED")
+        self.app.state.fts_services.state = SimpleNamespace(halted=False)
+
+        with self.app.state.session_factory() as session:
+            storage_key = session.get(Document, document["id"]).storage_key
+        stored_path = Path(self.temporary.name) / "files" / storage_key
+        stored_path.write_bytes(content + b"!")
+        corrupted = self.client.get(f"{endpoint}/download", headers=headers)
+        self.assertEqual(corrupted.status_code, 409)
+        self.assertEqual(corrupted.json()["code"], "FILE_CORRUPTED")
+        stored_path.write_bytes(content)
+
+        with closing(sqlite3.connect(Path(self.temporary.name) / "A.sqlite")) as connection:
+            with connection:
+                connection.execute("UPDATE certificates SET payload='{}' WHERE height=1")
+
+        invalid_chain = self.client.post(
+            f"{endpoint}/verify", headers=headers,
+            files={"file": ("photo.jpg", content)},
+        ).json()
+        self.assertEqual(invalid_chain["status"], "CHAIN_INVALID")
+        blocked_download = self.client.get(f"{endpoint}/download", headers=headers)
+        self.assertEqual(blocked_download.status_code, 409)
+        self.assertEqual(blocked_download.json()["code"], "CHAIN_INVALID")
+
+    def test_confirmed_database_status_without_proof_is_not_valid(self):
+        _, headers = self.register_and_login("Владелец", "owner@example.com")
+        document = self.client.post(
+            "/api/documents", headers=headers,
+            files={"file": ("photo.jpg", b"content")},
+        ).json()
+        with self.app.state.session_factory() as session:
+            transaction = session.scalar(select(BlockchainTransaction).where(
+                BlockchainTransaction.document_id == document["id"]
+            ))
+            transaction.status = "CONFIRMED"
+            session.commit()
+
+        endpoint = f"/api/documents/{document['id']}"
+        verification = self.client.post(
+            f"{endpoint}/verify", headers=headers,
+            files={"file": ("photo.jpg", b"content")},
+        ).json()
+        self.assertEqual(verification["status"], "NOT_CONFIRMED")
+        unavailable = self.client.get(f"{endpoint}/download", headers=headers)
+        self.assertEqual(unavailable.status_code, 503)
+        self.assertEqual(unavailable.json()["code"], "PROOF_UNAVAILABLE")

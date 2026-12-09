@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import uuid
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -12,6 +13,7 @@ from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.cors import CORSMiddleware
 
 from app.api.config import Settings, load_settings
@@ -28,8 +30,21 @@ from app.api.models import (
 )
 from app.api.security import create_access_token, hash_password, read_access_token, verify_password
 from app.api.storage import FileTooLargeError, clean_filename, file_path, hash_file, store_upload
+from app.consensus.contracts import ConsensusError, ErrorCode, ProofStatus, RecordProof
 from app.core.hashing import Blake2bHashService
 from app.core.record import Record
+
+
+logger = logging.getLogger(__name__)
+MAX_SEARCH_LENGTH = 100
+MAX_DOCUMENT_PAGE_SIZE = 100
+MAX_USER_PAGE_SIZE = 30
+
+
+def search_pattern(value: str) -> str:
+    cleaned = value.strip()[:MAX_SEARCH_LENGTH]
+    escaped = cleaned.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 
 class RegisterInput(BaseModel):
@@ -177,6 +192,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             fail(404, "NOT_FOUND", "Документ не найден")
         return document
 
+    def find_document_proof(transaction: BlockchainTransaction | None) -> RecordProof | None:
+        if transaction is None:
+            return None
+        services = getattr(application.state, "fts_services", None)
+        if services is None:
+            return None
+        network_state = getattr(services, "state", None)
+        if network_state is not None and network_state.halted:
+            fail(503, "NETWORK_HALTED", "Работа сети остановлена из-за конфликта цепочек")
+        return services.consensus.find_committed_record(
+            transaction.document_id,
+            transaction.record_hash,
+        )
+
+    def has_valid_commit(proof: RecordProof) -> bool:
+        if proof.status != ProofStatus.VALID or not proof.validation.is_valid:
+            return False
+        if proof.record is None or proof.block is None or proof.certificate is None:
+            return False
+        if proof.block_index is None or proof.block_hash is None:
+            return False
+        return (
+            proof.block.index == proof.block_index
+            and proof.block.hash == proof.block_hash
+            and proof.certificate.block_hash == proof.block_hash
+            and proof.record in proof.block.records
+        )
+
+    def proof_matches_document(
+        proof: RecordProof,
+        transaction: BlockchainTransaction,
+        document: Document,
+    ) -> bool:
+        return (
+            proof.record is not None
+            and proof.record.document_id == document.id
+            and proof.record.record_id == transaction.record_id
+            and proof.record.record_hash == transaction.record_hash
+            and proof.record.file_hash == document.file_hash
+        )
+
     @application.get("/health")
     def health():
         return {"status": "ok"}
@@ -217,13 +273,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return user_dto(user)
 
     @application.get("/api/users/search")
-    def search_users(user: UserDep, session: SessionDep, q: str = ""):
+    def search_users(
+        user: UserDep,
+        session: SessionDep,
+        q: str = "",
+        page: int = 1,
+        pageSize: int = 30,
+    ):
+        page = max(page, 1)
+        page_size = min(max(pageSize, 1), MAX_USER_PAGE_SIZE)
         query = select(User).where(User.is_active.is_(True), User.id != user.id)
         if q.strip():
-            pattern = f"%{q.strip()[:100]}%"
-            query = query.where(or_(User.name.ilike(pattern), User.email.ilike(pattern)))
-        users = session.scalars(query.order_by(User.name).limit(30)).all()
-        return {"items": [user_dto(item) for item in users]}
+            pattern = search_pattern(q)
+            query = query.where(or_(
+                User.name.ilike(pattern, escape="\\"),
+                User.email.ilike(pattern, escape="\\"),
+            ))
+        total = session.scalar(select(func.count()).select_from(query.subquery())) or 0
+        users = session.scalars(
+            query.order_by(User.name, User.id).offset((page - 1) * page_size).limit(page_size)
+        ).all()
+        return {
+            "items": [user_dto(item) for item in users],
+            "total": total,
+            "page": page,
+            "pageSize": page_size,
+        }
 
     @application.post("/api/documents", status_code=201)
     async def upload_document(user: UserDep, session: SessionDep, file: UploadFile = File(...)):
@@ -269,10 +344,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     DocumentPermission.document_id == Document.id
                 ).exists())
         if q.strip():
-            query = query.where(Document.filename.ilike(f"%{q.strip()[:100]}%"))
+            query = query.where(Document.filename.ilike(search_pattern(q), escape="\\"))
         total = session.scalar(select(func.count()).select_from(query.subquery())) or 0
         documents = session.scalars(
-            query.order_by(Document.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
+            query.order_by(Document.created_at.desc(), Document.id.desc())
+            .offset((page - 1) * page_size).limit(page_size)
         ).all()
         return {
             "items": [document_dto(session, document, user) for document in documents],
@@ -283,15 +359,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @application.get("/api/documents")
     def owned(user: UserDep, session: SessionDep, q: str = "", page: int = 1, pageSize: int = 20):
-        return list_documents(session, user, "owned", q, max(page, 1), min(max(pageSize, 1), 100))
+        page_size = min(max(pageSize, 1), MAX_DOCUMENT_PAGE_SIZE)
+        return list_documents(session, user, "owned", q, max(page, 1), page_size)
 
     @application.get("/api/documents/incoming")
     def incoming(user: UserDep, session: SessionDep, q: str = "", page: int = 1, pageSize: int = 20):
-        return list_documents(session, user, "incoming", q, max(page, 1), min(max(pageSize, 1), 100))
+        page_size = min(max(pageSize, 1), MAX_DOCUMENT_PAGE_SIZE)
+        return list_documents(session, user, "incoming", q, max(page, 1), page_size)
 
     @application.get("/api/documents/outgoing")
     def outgoing(user: UserDep, session: SessionDep, q: str = "", page: int = 1, pageSize: int = 20):
-        return list_documents(session, user, "outgoing", q, max(page, 1), min(max(pageSize, 1), 100))
+        page_size = min(max(pageSize, 1), MAX_DOCUMENT_PAGE_SIZE)
+        return list_documents(session, user, "outgoing", q, max(page, 1), page_size)
 
     @application.get("/api/documents/{document_id}")
     def get_document(document_id: str, user: UserDep, session: SessionDep):
@@ -305,10 +384,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         path = file_path(settings, document.storage_key)
         if not path.is_file():
             fail(503, "FILE_UNAVAILABLE", "Файл временно недоступен")
-        if hash_file(path) != document.file_hash:
+        current_hash = hash_file(path)
+        if current_hash != document.file_hash:
             add_log(session, user.id, document.id, "FILE_CORRUPTED")
             session.commit()
             fail(409, "FILE_CORRUPTED", "Сохранённый файл повреждён")
+
+        transaction = session.scalar(select(BlockchainTransaction).where(
+            BlockchainTransaction.document_id == document.id
+        ))
+        if transaction is not None and transaction.status == "CONFIRMED":
+            try:
+                proof = find_document_proof(transaction)
+            except ConsensusError as exception:
+                if exception.code == ErrorCode.CHAIN_INVALID:
+                    fail(409, "CHAIN_INVALID", "Локальная цепочка повреждена")
+                logger.warning("Не удалось проверить proof документа %s: %s", document.id, exception)
+                fail(503, "PROOF_UNAVAILABLE", "Подтверждение временно недоступно")
+            if proof is None or proof.status in (ProofStatus.NOT_FOUND, ProofStatus.NOT_CONFIRMED):
+                fail(503, "PROOF_UNAVAILABLE", "Подтверждение временно недоступно")
+            if not has_valid_commit(proof):
+                fail(409, "CHAIN_INVALID", "Подтверждение в локальной цепочке недействительно")
+            if not proof_matches_document(proof, transaction, document):
+                add_log(session, user.id, document.id, "FILE_CORRUPTED")
+                session.commit()
+                fail(409, "FILE_CORRUPTED", "Файл не совпадает с подтверждённой записью")
+
         add_log(session, user.id, document.id, "DOWNLOAD")
         session.commit()
         return FileResponse(path, filename=document.filename, media_type="application/octet-stream")
@@ -394,13 +495,61 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 digest.update(chunk)
         finally:
             await file.close()
+
+        current_hash = digest.hexdigest()
+        transaction = session.scalar(select(BlockchainTransaction).where(
+            BlockchainTransaction.document_id == document.id
+        ))
+        try:
+            proof = await run_in_threadpool(find_document_proof, transaction)
+        except ConsensusError as exception:
+            if exception.code != ErrorCode.CHAIN_INVALID:
+                logger.warning("Не удалось проверить proof документа %s: %s", document.id, exception)
+                fail(503, "PROOF_UNAVAILABLE", "Подтверждение временно недоступно")
+            proof = None
+            chain_invalid = True
+        else:
+            chain_invalid = False
+
+        status = ProofStatus.NOT_CONFIRMED
+        message = "Документ ещё не подтверждён в локальной цепочке"
+        if proof is None and transaction is not None and transaction.status == "CONFIRMED":
+            message = "Подтверждение на этой ноде пока недоступно"
+        registered_hash = None
+        block_index = None
+        record_hash = None
+
+        if chain_invalid or (proof is not None and proof.status == ProofStatus.CHAIN_INVALID):
+            status = ProofStatus.CHAIN_INVALID
+            message = "Локальная цепочка повреждена"
+        elif proof is not None and proof.status == ProofStatus.VALID:
+            if not has_valid_commit(proof):
+                status = ProofStatus.CHAIN_INVALID
+                message = "Подтверждение в локальной цепочке недействительно"
+            else:
+                registered_hash = proof.record.file_hash
+                block_index = proof.block_index
+                record_hash = proof.record.record_hash
+                if transaction is None or not proof_matches_document(proof, transaction, document):
+                    status = ProofStatus.INVALID
+                    message = "Данные документа не совпадают с подтверждённой записью"
+                elif current_hash != registered_hash:
+                    status = ProofStatus.INVALID
+                    message = "Файл не совпадает с подтверждённой записью"
+                else:
+                    status = ProofStatus.VALID
+                    message = "Целостность файла подтверждена"
+        elif proof is not None and proof.status == ProofStatus.INVALID:
+            status = ProofStatus.INVALID
+            message = "Подтверждённая запись недействительна"
+
         return {
-            "status": "NOT_CONFIRMED",
-            "currentHash": digest.hexdigest(),
-            "registeredHash": None,
-            "blockIndex": None,
-            "recordHash": None,
-            "message": "Проверка по подтверждённой цепочке пока недоступна",
+            "status": status,
+            "currentHash": current_hash,
+            "registeredHash": registered_hash,
+            "blockIndex": block_index,
+            "recordHash": record_hash,
+            "message": message,
         }
 
     @application.delete("/api/documents/{document_id}")
@@ -413,12 +562,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ))
         if transaction is not None and transaction.status == "CONFIRMING":
             fail(409, "CONFIRMING", "Дождитесь завершения согласования")
+        path = file_path(settings, document.storage_key)
+        removed_path = path.with_name(f".deleted-{document.storage_key}")
         if document.status != "DELETED":
-            path = file_path(settings, document.storage_key)
-            removed_path = path.with_name(f".deleted-{document.storage_key}")
-            file_exists = path.exists()
-            if file_exists:
-                path.replace(removed_path)
+            try:
+                file_exists = path.exists()
+                if file_exists:
+                    path.replace(removed_path)
+            except OSError as exception:
+                logger.error("Не удалось подготовить удаление файла %s: %s", document.id, exception)
+                fail(503, "FILE_UNAVAILABLE", "Файл временно недоступен")
             document.status = "DELETED"
             document.deleted_at = now_utc()
             outbox = session.scalar(select(RegistrationOutbox).where(
@@ -435,10 +588,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except Exception:
                 session.rollback()
                 if file_exists:
-                    removed_path.replace(path)
+                    try:
+                        removed_path.replace(path)
+                    except OSError:
+                        logger.exception("Не удалось восстановить файл %s после отката", document.id)
+                        fail(503, "FILE_UNAVAILABLE", "Не удалось восстановить файл после ошибки удаления")
                 raise
-            if file_exists:
+        try:
+            if removed_path.exists():
                 removed_path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Не удалось очистить удалённый файл %s", document.id)
         return {"status": "DELETED"}
 
     @application.get("/api/notifications")
