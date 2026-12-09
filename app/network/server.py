@@ -1,4 +1,3 @@
-import argparse
 import json
 import logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -6,8 +5,6 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from app.network.contracts import APIError, MAX_BODY_BYTES, peer_base_url
-from app.network.instance import DataDirectoryInUseError, lock_data_directory
-from app.network.node import Node
 
 logger = logging.getLogger(__name__)
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -154,43 +151,10 @@ def make_server(host, port, node, *, demo_enabled=False, advertise_url=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="HTTP-нода и первый UI распределённой цепочки")
-    parser.add_argument("--node-id", required=True, help="Например A или B")
-    parser.add_argument("--data-dir", required=True, help="Отдельный каталог с chain.json")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--advertise-url", help="Адрес этой ноды, по которому пир запрашивает блок")
-    parser.add_argument("--network-id", default=None, help="Идентификатор сети (по умолчанию общий demo v1)")
-    parser.add_argument("--timeout", type=float, default=2.0)
-    parser.add_argument("--allow-remote-peers", action="store_true", help="Разрешить обращение за пределы loopback; только для доверенных сетей")
-    parser.add_argument("--demo", action="store_true", help="Разрешить POST /api/v1/demo/blocks")
-    args = parser.parse_args()
-    if not 1 <= args.port <= 65535:
-        parser.error("--port должен быть числом от 1 до 65535")
-    if args.timeout <= 0:
-        parser.error("--timeout должен быть больше нуля")
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    kwargs = {"allow_remote_peers": args.allow_remote_peers, "timeout": args.timeout}
-    if args.network_id is not None:
-        kwargs["network_id"] = args.network_id
-    try:
-        with lock_data_directory(args.data_dir) as data_dir:
-            node = Node(args.node_id, data_dir, **kwargs)
-            with make_server(
-                args.host,
-                args.port,
-                node,
-                demo_enabled=args.demo,
-                advertise_url=args.advertise_url,
-            ) as server:
-                print(f"Node {args.node_id}: http://{args.host}:{args.port}  data={data_dir}", flush=True)
-                print(f"UI: http://{args.host}:{args.port}/", flush=True)
-                try:
-                    server.serve_forever(poll_interval=0.1)
-                except KeyboardInterrupt:
-                    print("Остановка ноды", flush=True)
-    except (DataDirectoryInUseError, OSError, ValueError) as error:
-        parser.error(str(error))
+    raise SystemExit(
+        "Legacy server is disabled. Use uvicorn app.network.app:create_app --factory. "
+        "make_server is retained only for regression tests."
+    )
 
 
 if __name__ == "__main__":
