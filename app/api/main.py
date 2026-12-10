@@ -7,7 +7,7 @@ from datetime import date, datetime, time, timezone
 from typing import Annotated
 
 import jwt
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.cors import CORSMiddleware
 
+from app.api.auth_rate_limit import consume_auth_limit
 from app.api.config import Settings, load_settings
 from app.api.database import create_session_factory, session_scope
 from app.api.models import (
@@ -160,7 +161,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def http_error(_, exception: HTTPException):
         detail = exception.detail
         if isinstance(detail, dict) and "code" in detail:
-            return JSONResponse(status_code=exception.status_code, content=detail)
+            return JSONResponse(
+                status_code=exception.status_code,
+                content=detail,
+                headers=exception.headers,
+            )
         return JSONResponse(
             status_code=exception.status_code,
             content={"code": "HTTP_ERROR", "message": str(detail)},
@@ -195,6 +200,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return user
 
     AdminDep = Annotated[User, Depends(current_admin)]
+
+    def enforce_auth_limit(
+        session: Session,
+        request: Request,
+        action: str,
+        email: str | None = None,
+    ) -> None:
+        remote_address = request.client.host if request.client is not None else "unknown"
+        retry_after = consume_auth_limit(
+            session,
+            settings.jwt_secret,
+            action,
+            remote_address,
+            email,
+        )
+        if retry_after:
+            raise HTTPException(
+                status_code=429,
+                detail={"code": "RATE_LIMITED", "message": "Слишком много запросов. Повторите позже"},
+                headers={"Retry-After": str(retry_after)},
+            )
 
     def accessible_document(session: Session, document_id: str, user: User) -> Document:
         try:
@@ -299,8 +325,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"status": "ok"}
 
     @application.post("/api/auth/register", status_code=201)
-    def register(data: RegisterInput, session: SessionDep):
+    def register(data: RegisterInput, request: Request, session: SessionDep):
         email = str(data.email).strip().lower()
+        enforce_auth_limit(session, request, "register")
         if not data.name.strip():
             fail(422, "INVALID_NAME", "Укажите имя")
         user = User(email=email, name=data.name.strip(), password_hash=hash_password(data.password))
@@ -313,8 +340,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return user_dto(user)
 
     @application.post("/api/auth/login")
-    def login(data: LoginInput, session: SessionDep):
+    def login(data: LoginInput, request: Request, session: SessionDep):
         email = str(data.email).strip().lower()
+        enforce_auth_limit(session, request, "login", email)
         user = session.scalar(select(User).where(User.email == email))
         if user is None or not verify_password(user.password_hash, data.password):
             fail(401, "BAD_CREDENTIALS", "Неверный email или пароль")

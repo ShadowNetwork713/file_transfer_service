@@ -17,6 +17,25 @@ function headersFor(body?: BodyInit | null): Headers {
   return headers;
 }
 
+function errorMessage(payload: unknown, fallback: string): string {
+  if (!payload || typeof payload !== 'object') return fallback;
+
+  const error = payload as { detail?: unknown; message?: unknown };
+  if (typeof error.detail === 'string') return error.detail;
+
+  if (Array.isArray(error.detail)) {
+    const firstError = error.detail[0] as { msg?: unknown } | undefined;
+    if (typeof firstError?.msg === 'string') return firstError.msg;
+  }
+
+  if (error.detail && typeof error.detail === 'object') {
+    const detail = error.detail as { message?: unknown };
+    if (typeof detail.message === 'string') return detail.message;
+  }
+
+  return typeof error.message === 'string' ? error.message : fallback;
+}
+
 export async function request<T>(path: string, method = 'GET', body?: BodyInit): Promise<T> {
   let response: Response;
   try {
@@ -30,7 +49,7 @@ export async function request<T>(path: string, method = 'GET', body?: BodyInit):
   }
   if (!response.ok) {
     const error = await response.json().catch(() => null);
-    throw new Error(error?.detail?.message || error?.message || 'Не удалось выполнить запрос');
+    throw new Error(errorMessage(error, 'Не удалось выполнить запрос'));
   }
   return await response.json() as T;
 }
@@ -50,7 +69,7 @@ export async function downloadFile(id: string, filename: string): Promise<void> 
   }
   if (!response.ok) {
     const error = await response.json().catch(() => null);
-    throw new Error(error?.detail?.message || error?.message || 'Не удалось скачать файл');
+    throw new Error(errorMessage(error, 'Не удалось скачать файл'));
   }
   const url = URL.createObjectURL(await response.blob());
   const link = document.createElement('a');

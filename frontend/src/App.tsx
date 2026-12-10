@@ -1,5 +1,5 @@
 import {useEffect, useState, type FormEvent, type ReactNode} from 'react';
-import {Bell, Blocks, Download, FileCheck, Files, Inbox, LayoutDashboard, ListChecks, LogOut, Network, Send, ShieldCheck, Trash2, Upload, UserRound, Users, X} from 'lucide-react';
+import {Bell, Blocks, Download, FileCheck, Files, Inbox, LayoutDashboard, ListChecks, LogOut, Menu, Network, Send, ShieldCheck, Trash2, Upload, UserRound, Users, X} from 'lucide-react';
 import {downloadFile, getToken, request, setToken} from './api/http';
 import type {AdminPage, AdminUser, AuditEntry, BlockDetail, BlockSummary, ConsensusSummary, DocumentItem, HistoryItem, NodeSummary, Notification, Page, Paged, RegistrationStatus, User, Verification} from './types';
 
@@ -71,6 +71,10 @@ function Auth({onSuccess, onError}:{onSuccess:(user:User, token:string)=>void; o
 
   async function submit(event:FormEvent) {
     event.preventDefault();
+    if(register && password.length < 8) {
+      onError('Пароль должен содержать не менее 8 символов');
+      return;
+    }
     setBusy(true);
     try {
       if(register) {
@@ -221,10 +225,10 @@ function AdminPanel({page,currentUserId}:{page:AdminPage;currentUserId:string}) 
     {error&&<div className="notice error section" role="alert"><span>{error}</span>{refreshButton}</div>}
     {actionError&&<div className="notice error section" role="alert">{actionError}</div>}
     {loading?<div className="card empty" role="status">Загрузка данных…</div>:!error&&<>
-      {page==='admin-users'&&<><section className="table-card"><div className="table-scroll"><table><thead><tr><th>Имя</th><th>Email</th><th>Роль</th><th>Состояние</th><th>Создан</th><th>Действие</th></tr></thead><tbody>
+      {page==='admin-users'&&<><p className="table-hint">Таблица прокручивается вправо</p><section className="table-card"><div className="table-scroll" role="region" aria-label="Список пользователей" tabIndex={0}><table><thead><tr><th>Имя</th><th>Email</th><th>Роль</th><th>Состояние</th><th>Создан</th><th>Действие</th></tr></thead><tbody>
         {users.map(item=><tr key={item.id}><td>{item.name}</td><td>{item.email}</td><td>{item.role==='admin'?'Администратор':'Пользователь'}</td><td><span className={`tag ${item.active?'ok':'bad'}`}>{item.active?'Активен':'Заблокирован'}</span></td><td>{formatDate(item.createdAt)}</td><td>{item.id!==currentUserId&&<Button disabled={!!actionBusy} danger={item.active} onClick={()=>void changeUserActive(item)}>{actionBusy===item.id?'Подождите…':item.active?'Заблокировать':'Разблокировать'}</Button>}</td></tr>)}
       </tbody></table></div>{users.length===0&&<div className="empty">Пользователи не найдены</div>}</section><AdminPager page={pageNumber} total={total} onChange={setPageNumber}/></>}
-      {page==='admin-logs'&&<><section className="table-card"><div className="table-scroll"><table><thead><tr><th>Время</th><th>Действие</th><th>Уровень</th><th>Пользователь</th><th>Документ</th><th>Нода</th><th>Детали</th></tr></thead><tbody>
+      {page==='admin-logs'&&<><p className="table-hint">Таблица прокручивается вправо</p><section className="table-card"><div className="table-scroll" role="region" aria-label="Журнал действий" tabIndex={0}><table><thead><tr><th>Время</th><th>Действие</th><th>Уровень</th><th>Пользователь</th><th>Документ</th><th>Нода</th><th>Детали</th></tr></thead><tbody>
         {logs.map(item=><tr key={item.id}><td>{formatDate(item.createdAt)}</td><td>{item.action}</td><td>{item.level}</td><td>{item.userId||'—'}</td><td>{item.documentId||'—'}</td><td>{item.nodeId||'—'}</td><td className="admin-details">{JSON.stringify(item.details)}</td></tr>)}
       </tbody></table></div>{logs.length===0&&<div className="empty">Событий нет</div>}</section><AdminPager page={pageNumber} total={total} onChange={setPageNumber}/></>}
       {page==='admin-nodes'&&<>
@@ -275,6 +279,7 @@ export default function App() {
   const [contentLoading, setContentLoading] = useState(false);
   const [contentError, setContentError] = useState('');
   const [dark, setDark] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [revision, setRevision] = useState(0);
 
   useEffect(()=>{
@@ -345,6 +350,12 @@ export default function App() {
             setDocuments(result.items);
             setTotal(result.total);
             setContentError('');
+            if(page==='incoming' && dialog==='document' && selected &&
+              !result.items.some(document=>document.id===selected.id)) {
+              setSelected(null);
+              setDialog(null);
+              setMessage('Доступ к документу отозван');
+            }
             if(page!=='dashboard' && result.total>0 && listPage>Math.ceil(result.total/LIST_PAGE_SIZE)) {
               setListPage(Math.ceil(result.total/LIST_PAGE_SIZE));
             }
@@ -359,7 +370,7 @@ export default function App() {
     void refresh(true);
     const interval = page==='profile' ? null : window.setInterval(()=>void refresh(),5000);
     return ()=>{active=false;if(interval!==null)window.clearInterval(interval);};
-  },[user,page,searchQuery,listPage,registrationFilter,dateFrom,dateTo,revision]);
+  },[user,page,searchQuery,listPage,registrationFilter,dateFrom,dateTo,revision,dialog,selected?.id]);
 
   useEffect(()=>{
     if(!message) return;
@@ -407,6 +418,7 @@ export default function App() {
 
   function navigate(nextPage:Page) {
     setPage(nextPage);
+    setSidebarOpen(false);
     setSearch('');
     setListPage(1);
     setRegistrationFilter('');
@@ -425,14 +437,15 @@ export default function App() {
   const confirmed = owned.filter(document=>document.registrationStatus==='CONFIRMED');
 
   return <div className={'app '+(dark?'dark':'')}><div className="layout">
-    <aside className="sidebar">
-      <div className="brand"><div className="brand-icon"><ShieldCheck size={24}/></div><div><b>fts<span>.</span></b><small>File Transfer Service</small></div></div>
+    <aside id="main-navigation" className={`sidebar ${sidebarOpen?'expanded':''}`}>
+      <div className="brand"><div className="brand-icon"><ShieldCheck size={24}/></div><div><b>fts<span>.</span></b><small>File Transfer Service</small></div><button className="icon-btn sidebar-close" aria-label="Закрыть меню" onClick={()=>setSidebarOpen(false)}><X size={18}/></button></div>
       <div className="nav-label">Рабочее пространство</div>
       {navigation.map(({page:itemPage,title,icon:Icon})=><button key={itemPage} title={title} className={'nav '+(page===itemPage?'active':'')} onClick={()=>navigate(itemPage)}><Icon size={18}/><span>{title}</span></button>)}
       {user.role==='admin'&&<><div className="nav-label">Администрирование</div>{adminNavigation.map(({page:itemPage,title,icon:Icon})=><button key={itemPage} title={title} className={'nav '+(page===itemPage?'active':'')} onClick={()=>navigate(itemPage)}><Icon size={18}/><span>{title}</span></button>)}</>}
       <div className="sidebar-bottom"><button className="nav" onClick={signOut}><LogOut size={18}/><span>Выйти</span></button></div>
     </aside>
-    <main className="workspace"><header className="topbar"><div className="breadcrumbs">FTS / <strong>{pageTitle}</strong></div><div className="top-actions"><button className="icon-btn" title="Тема" onClick={()=>setDark(!dark)}>◐</button><button className="profile-btn" onClick={()=>navigate('profile')}><div className="avatar">{user.name[0]}</div><strong>{user.name}</strong></button></div></header>
+    {sidebarOpen&&<button className="sidebar-backdrop" aria-label="Закрыть меню" onClick={()=>setSidebarOpen(false)}/>}
+    <main className="workspace"><header className="topbar"><div className="breadcrumbs"><button className="icon-btn mobile-menu" aria-label="Открыть меню" aria-controls="main-navigation" aria-expanded={sidebarOpen} onClick={()=>setSidebarOpen(true)}><Menu size={19}/></button> FTS / <strong>{pageTitle}</strong></div><div className="top-actions"><button className="icon-btn" title="Тема" onClick={()=>setDark(!dark)}>◐</button><button className="profile-btn" onClick={()=>navigate('profile')}><div className="avatar">{user.name[0]}</div><strong>{user.name}</strong></button></div></header>
       <div className="content">
          <div className="heading"><div><h1>{pageTitle}</h1><p>{isAdminPage(page)?'Реальные данные сервиса':page==='dashboard'?'Ваши файлы и действия':page==='profile'?'Данные учётной записи':'Работа с файлами'}</p></div>{(page==='dashboard'||page==='documents')&&<Button primary onClick={()=>{setOperationError('');setDialog('upload');}}><Upload size={16}/> Загрузить файл</Button>}</div>
         {page==='dashboard'&&<><div className="grid3"><section className="card"><div className="stat-label">Мои документы</div><div className="stat-value">{total}</div></section><section className="card"><div className="stat-label">Подтверждены среди показанных</div><div className="stat-value">{confirmed.length}</div></section><section className="card"><div className="stat-label">Ожидают среди показанных</div><div className="stat-value">{owned.filter(document=>document.registrationStatus!=='CONFIRMED').length}</div></section></div><h2 className="section-title">Последние документы</h2></>}
@@ -489,7 +502,9 @@ export default function App() {
       <Button onClick={()=>{setSearch('');setSearchQuery('');setVerifyId(selected.id);setPage('verify');setDialog(null);setOperationError('');}}><FileCheck size={16}/> Проверить</Button>
       {selected.canShare&&<Button onClick={()=>{setReceiverId('');setReceiverSearch('');setReceivers([]);setOperationError('');setDialog('share');}}><Send size={16}/> Передать</Button>}
       {selected.canDelete&&<Button danger onClick={()=>{setOperationError('');setDialog('delete');}}><Trash2 size={16}/> Удалить</Button>}
-      {page==='incoming'&&<Button disabled={busy} onClick={()=>void run(()=>request(`/api/documents/${selected.id}/received`,'POST'),'Получение отмечено','Подтверждение получения')}>Подтвердить получение</Button>}
+      {page==='incoming'&&(selected.recipients.find(recipient=>recipient.id===user.id)?.receivedAt
+        ? <span className="tag ok">Получение подтверждено</span>
+        : <Button disabled={busy} onClick={()=>void run(()=>request(`/api/documents/${selected.id}/received`,'POST'),'Получение отмечено','Подтверждение получения')}>Подтвердить получение</Button>)}
     </div>
     <OperationFeedback operation={operation} error={operationError}/>
   </Modal>}
