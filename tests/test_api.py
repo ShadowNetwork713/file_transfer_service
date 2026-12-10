@@ -562,7 +562,8 @@ class ApiFlowTest(unittest.TestCase):
         leader.accept_vote(vote.to_dict())
 
         self.app.state.fts_services.settings = SimpleNamespace(
-            node_id="A", peers={"A": "http://a", "B": "http://b", "C": "http://c"}
+            node_id="A", peers={"A": "http://a", "B": "http://b", "C": "http://c"},
+            http_timeout=5,
         )
         self.app.state.fts_services.auth = object()
         self.app.state.fts_services.state = SimpleNamespace(halted=False)

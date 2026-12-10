@@ -872,7 +872,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         services = network_services()
         status = await run_in_threadpool(local_status)
         nodes = {services.settings.node_id: node_dto(status, halted=services.state.halted)}
-        client = PeerClient(services.settings, services.auth)
+        client = PeerClient(services.settings, services.auth,
+                            timeout=min(2.0, services.settings.http_timeout), retries=0)
         remote_ids = [node_id for node_id in services.settings.peers
                       if node_id != services.settings.node_id]
 

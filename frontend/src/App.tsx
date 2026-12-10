@@ -1,4 +1,4 @@
-import {useEffect, useState, type FormEvent, type ReactNode} from 'react';
+import {useEffect, useRef, useState, type FormEvent, type ReactNode} from 'react';
 import {Bell, Blocks, Download, FileCheck, Files, Inbox, LayoutDashboard, ListChecks, LogOut, Menu, Network, Send, ShieldCheck, Trash2, Upload, UserRound, Users, X} from 'lucide-react';
 import {downloadFile, getToken, request, setToken} from './api/http';
 import type {AdminPage, AdminUser, AuditEntry, BlockDetail, BlockSummary, ConsensusSummary, DocumentItem, HistoryItem, NodeSummary, Notification, Page, Paged, RegistrationStatus, User, Verification} from './types';
@@ -115,6 +115,7 @@ function AdminPager({page,total,onChange}:{page:number;total:number;onChange:(pa
 }
 
 function AdminPanel({page,currentUserId}:{page:AdminPage;currentUserId:string}) {
+  const loadedPage = useRef<AdminPage|null>(null);
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [logs, setLogs] = useState<AuditEntry[]>([]);
   const [nodes, setNodes] = useState<NodeSummary[]>([]);
@@ -145,7 +146,10 @@ function AdminPanel({page,currentUserId}:{page:AdminPage;currentUserId:string}) 
   useEffect(()=>{
     let active = true;
     async function refresh(showLoading = false) {
-      if(showLoading) {setLoading(true);setError('');}
+      if(showLoading) {
+        if(loadedPage.current!==page) setLoading(true);
+        setError('');
+      }
       try {
         if(page==='admin-users') {
           const query = new URLSearchParams({q:searchQuery,page:String(pageNumber),pageSize:String(LIST_PAGE_SIZE)});
@@ -169,6 +173,7 @@ function AdminPanel({page,currentUserId}:{page:AdminPage;currentUserId:string}) 
           const result = await request<Paged<BlockSummary>>(`/api/admin/blocks?${query}`);
           if(active) {setBlocks(result.items);setTotal(result.total);setError('');}
         }
+        if(active) loadedPage.current = page;
       } catch(failure) {
         if(active) setError((failure as Error).message);
       } finally {

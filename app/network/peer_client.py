@@ -16,10 +16,12 @@ logger = logging.getLogger(__name__)
 
 
 class PeerClient:
-    def __init__(self, settings: NetworkSettings, auth: PeerAuth, *, transport=None):
+    def __init__(self, settings: NetworkSettings, auth: PeerAuth, *, transport=None,
+                 timeout: float | None = None, retries: int | None = None):
         self.settings = settings
         self.auth = auth
-        self._client = httpx.AsyncClient(timeout=httpx.Timeout(settings.http_timeout),
+        self._retries = settings.retries if retries is None else retries
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(settings.http_timeout if timeout is None else timeout),
             follow_redirects=False, trust_env=False, transport=transport)
 
     async def close(self) -> None:
@@ -31,7 +33,7 @@ class PeerClient:
         body = b"" if value is None else to_canonical_json(value.to_dict() if hasattr(value, "to_dict") else value).encode()
         if len(body) > self.settings.max_body_bytes:
             raise PeerError("BODY_TOO_LARGE", "Peer request exceeds configured limit", 413)
-        for attempt in range(self.settings.retries + 1):
+        for attempt in range(self._retries + 1):
             headers = self.auth.headers(method, path, body)
             headers["content-type"] = "application/json"
             nonce = json.loads(headers["x-fts-meta"])["nonce"]
@@ -60,7 +62,7 @@ class PeerClient:
                 failure.__cause__ = error
             except PeerError as error:
                 failure = error
-            if not failure.temporary or attempt == self.settings.retries:
+            if not failure.temporary or attempt == self._retries:
                 raise failure
             logger.warning("peer_retry nodeId=%s peer=%s code=%s attempt=%s",
                            self.settings.node_id, node, failure.code, attempt + 1)
